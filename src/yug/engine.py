@@ -196,7 +196,10 @@ class CachedUnivariateEngine:
         if state is not None:
             m2 = m2 + state.m2.unsqueeze(1)
 
-        c_std = torch.sqrt(m2 / safe_n + self.eps)
+        # Float32 rounding on a long flat, large-magnitude stretch can leave the
+        # running sum slightly negative, and the sqrt NaN. The model clamps it for
+        # the same reason; the state below stays unclamped, as its cumsum does.
+        c_std = torch.sqrt(m2.clamp(min=0.0) / safe_n + self.eps)
 
         mean = cm.view(b, t, p)[:, :, -1:]
         std = c_std.view(b, t, p)[:, :, -1:]

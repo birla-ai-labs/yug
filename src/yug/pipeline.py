@@ -21,12 +21,16 @@ rather than pretending each block is independent.
 Feeding back the sample rather than the median matters: a median-feedback
 rollout collapses toward a smooth line and reports a band far too narrow to be
 honest about multi-block uncertainty.
+
+That is ``mode="standard"``, the default. ``mode="accurate"`` is an opt-in that
+decodes the same network with less sampling noise and from two context lengths;
+see :class:`~yug.configs.PredictionConfig`.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -41,9 +45,11 @@ from .model import Yug_Model
 from .utils import (
     QuantileSampler,
     freq_id,
+    mix_quantile_bands,
     normalize_freq,
     pad_to_patch_multiple,
     patchify,
+    stratified_uniforms,
 )
 
 logger = logging.getLogger(__name__)
@@ -57,6 +63,26 @@ _SCALE_MARGIN = 100.0
 # Contexts per forward pass in the covariate rollout. Fixed, so a forecast never
 # depends on ``num_samples`` or on which call built the cached forecaster.
 _MULTIVARIATE_BATCH = 32
+
+# "accurate" mode: the second, shorter context window is never cut below this
+# many points, and is used only if at least this share of it was observed.
+_MIN_HALF_WINDOW = 256
+_MIN_OBSERVED = 0.5
+
+# "accurate" mode: how much that shorter window counts. The full window stays in
+# charge: an even split scores about the same on average, but loses far more on
+# the series whose long history matters.
+_HALF_WINDOW_WEIGHT = 0.25
+
+# "accurate" mode: when an outage leaves fewer observed points than this in the
+# context window (or an eighth of a window under 512), that is too little to
+# forecast from, and older observations are brought into it.
+_MIN_WINDOW_POINTS = 64
+
+# "accurate" mode: zero counts as a floor when the history never goes below it
+# and at least this share of it sits exactly on it. Merely being positive so far
+# is not enough: a declining series would be cut off at zero just as it crosses.
+_MIN_ZEROS = 0.05
 
 __all__ = ["YugPipeline"]
 
@@ -86,6 +112,7 @@ class YugPipeline(BaseForecastPipeline):
 
         self.quantile_levels: list[float] = list(config.quantiles)
         self._sampler = QuantileSampler(self.quantile_levels)
+        self._pinned_sampler = QuantileSampler(self.quantile_levels, tails="pinned")
 
         self._patch_len = config.patch_len
         self._output_len = config.output_dim
@@ -274,6 +301,8 @@ class YugPipeline(BaseForecastPipeline):
         pad_side: str | None = None,
         seed: int | np.random.Generator | None = None,
         item_ids: Sequence[Any] | None = None,
+        mode: str | None = None,
+        non_negative: bool | None = None,
     ) -> QuantileForecast:
         """Forecast ``prediction_length`` steps beyond each context series.
 
@@ -303,6 +332,16 @@ class YugPipeline(BaseForecastPipeline):
             gives the same answer. A ``np.random.Generator`` is used as-is and
             left advanced, so one stream can span several calls.
 
+        ``mode``
+            ``"standard"`` or ``"accurate"``. The default, ``"standard"``, is the
+            decoding behind the published scores; ``"accurate"`` is slower and
+            scores better. See :class:`~yug.configs.PredictionConfig`.
+
+        ``non_negative``
+            ``True`` cuts the forecast off at zero, ``False`` never does. By
+            default only ``"accurate"`` mode does so, and only for a series whose
+            history shows zero to be a floor.
+
         Returns a :class:`~yug.base.QuantileForecast` of shape
         ``(n_series, n_quantiles, prediction_length)``.
         """
@@ -327,6 +366,10 @@ class YugPipeline(BaseForecastPipeline):
         side = pad_side or d.pad_side
         if engine_mode not in ("cached", "exact"):
             raise ValueError(f"engine must be 'cached' or 'exact', got {engine_mode!r}")
+        decoding = mode or d.mode
+        if decoding not in ("standard", "accurate"):
+            raise ValueError(f"mode must be 'standard' or 'accurate', got {decoding!r}")
+        floor = non_negative if non_negative is not None else d.non_negative
 
         series_list = _as_series_list(context)
         freqs = _broadcast_freq(freq, len(series_list))
@@ -345,6 +388,8 @@ class YugPipeline(BaseForecastPipeline):
                         engine=engine_mode,
                         pad_side=side,
                         rng=rng,
+                        accurate=decoding == "accurate",
+                        non_negative=floor,
                     )
                 )
 
@@ -364,8 +409,16 @@ class YugPipeline(BaseForecastPipeline):
         engine: str,
         pad_side: str,
         rng: np.random.Generator,
+        accurate: bool,
+        non_negative: bool | None,
     ) -> np.ndarray:
         """One series -> ``(n_quantiles, horizon)``."""
+        if accurate:
+            # How many draws a series needs depends on how many windows it is
+            # forecast from. A generator of its own keeps that from shifting
+            # every later series in the call.
+            rng = np.random.default_rng(int(rng.integers(2**63)))
+
         multivariate = target.ndim == 2
         if target.shape[-1] == 0:
             raise ValueError("context is empty; supply at least one observation.")
@@ -409,8 +462,74 @@ class YugPipeline(BaseForecastPipeline):
         # same stream is unchanged.
         if finite.size and not np.ptp(finite) > 0:
             rng.random(n_samples * n_steps)
-            return np.full((self._n_quantiles, horizon), finite[-1], dtype=np.float32)
+            level = max(finite[-1], 0.0) if non_negative else finite[-1]
+            return np.full((self._n_quantiles, horizon), level, dtype=np.float32)
 
+        def forecast_from(
+            x: np.ndarray, window: int | None, *, accurate: bool = accurate
+        ) -> np.ndarray:
+            return self._predict_window(
+                x,
+                freq,
+                horizon,
+                n_steps=n_steps,
+                n_samples=n_samples,
+                context_length=window,
+                engine=engine,
+                pad_side=pad_side,
+                rng=rng,
+                accurate=accurate,
+            )
+
+        original = target
+        if accurate:
+            target = _shorten_trailing_gap(target, context_length)
+            channel = target[0] if multivariate else target
+
+        band = forecast_from(target, context_length)
+        if accurate and not np.isfinite(band).all():
+            # Whatever went wrong, do no worse than standard mode.
+            band = forecast_from(original, context_length, accurate=False)
+        half = _half_window(channel, context_length) if accurate else None
+        if half is not None:
+            recent = forecast_from(target, half)
+            # The second opinion may only ever add to a forecast, never sink it.
+            if np.isfinite(recent).all():
+                band = mix_quantile_bands(
+                    np.stack([band, recent]),
+                    self.quantile_levels,
+                    weights=[1.0 - _HALF_WINDOW_WEIGHT, _HALF_WINDOW_WEIGHT],
+                )
+
+        if non_negative is None:
+            non_negative = accurate and _has_zero_floor(finite)
+        if non_negative:
+            band = np.maximum(band, 0.0)
+
+        if not np.isfinite(band).all():
+            raise ValueError(
+                "forecast contained non-finite values; this could mean the "
+                "context magnitude overflowed float32 statistics — rescaling the "
+                "series before forecasting might help."
+            )
+        return band
+
+    def _predict_window(
+        self,
+        target: np.ndarray,
+        freq: str,
+        horizon: int,
+        *,
+        n_steps: int,
+        n_samples: int,
+        context_length: int | None,
+        engine: str,
+        pad_side: str,
+        rng: np.random.Generator,
+        accurate: bool,
+    ) -> np.ndarray:
+        """Forecast from the latest ``context_length`` points of one series."""
+        multivariate = target.ndim == 2
         if context_length and target.shape[-1] > context_length:
             target = target[..., -context_length:]
 
@@ -439,25 +558,114 @@ class YugPipeline(BaseForecastPipeline):
         # masked out of attention and the normalisation statistics.
         target, _ = pad_to_patch_multiple(target, self._patch_len, pad_side)
 
-        if multivariate:
-            paths = self._rollout_multivariate(target, freq, n_steps, n_samples, rng)
-        elif engine == "cached":
-            paths = self._rollout_cached(target, freq, n_steps, n_samples, rng)
+        if accurate:
+            band = self._decode_accurate(target, freq, n_steps, n_samples, engine, rng)
+            band = band[:, :horizon]
         else:
-            paths = self._rollout_exact(target, freq, n_steps, n_samples, rng)
+            if multivariate:
+                paths = self._rollout_multivariate(target, freq, n_steps, n_samples, rng)
+            elif engine == "cached":
+                paths = self._rollout_cached(target, freq, n_steps, n_samples, rng)
+            else:
+                paths = self._rollout_exact(target, freq, n_steps, n_samples, rng)
 
-        traj = paths[:, :horizon]
-        band = np.quantile(traj, self.quantile_levels, axis=0).astype(np.float32)
+            traj = paths[:, :horizon]
+            band = np.quantile(traj, self.quantile_levels, axis=0).astype(np.float32)
+
         if affine is not None:
             offset, gain = affine
             band = (band / gain + offset).astype(np.float32)
-        if not np.isfinite(band).all():
-            raise ValueError(
-                "forecast contained non-finite values; this could mean the "
-                "context magnitude overflowed float32 statistics — rescaling the "
-                "series before forecasting might help."
-            )
         return band
+
+    # ------------------------------------------------------ accurate decoding
+    def _decode_accurate(
+        self,
+        target: np.ndarray,
+        freq: str,
+        n_steps: int,
+        n_paths: int,
+        engine: str,
+        rng: np.random.Generator,
+    ) -> np.ndarray:
+        """``mode="accurate"``: ``(n_quantiles, n_steps * output_len)``.
+
+        The first block is the quantile head itself; sampling it and measuring
+        the samples' quantiles would only add noise. Later blocks have no head of
+        their own, so they are sampled as in the standard rollout, but evenly.
+
+        Covariates are only observed up to the forecast origin. They condition
+        the first block; from there each path rolls forward on the target alone,
+        which beats inventing covariate values and is far cheaper.
+        """
+        covariate_head = None
+        if target.ndim == 2:
+            covariate_head = np.sort(self._multivariate_qf([target], freq)[0], axis=0)
+            if n_steps == 1:
+                return covariate_head
+            target = target[0]
+
+        head, advance = self._begin_univariate(target, freq, n_steps, n_paths, engine)
+        if covariate_head is not None:
+            head = covariate_head
+        if n_steps == 1:
+            return head
+
+        out = self._output_len
+        sampled = np.empty((n_paths, n_steps * out), dtype=np.float32)
+        qf = np.broadcast_to(head, (n_paths, *head.shape))
+        for step in range(n_steps):
+            block = self._pinned_sampler(qf, stratified_uniforms(n_paths, rng))
+            sampled[:, step * out : (step + 1) * out] = block
+            if step < n_steps - 1:
+                qf = np.sort(advance(block), axis=1)
+
+        later = np.quantile(sampled[:, out:], self.quantile_levels, axis=0)
+        return np.concatenate([head, later.astype(np.float32)], axis=1)
+
+    def _begin_univariate(
+        self, target: np.ndarray, freq: str, n_steps: int, n_paths: int, engine: str
+    ) -> tuple[np.ndarray, Callable[[np.ndarray], np.ndarray]]:
+        """Forecast the first block, and say how to forecast the ones after it.
+
+        Returns the sorted ``(n_quantiles, output_len)`` head, and a function
+        that takes one sampled block per path, ``(n_paths, output_len)``, and
+        returns the next block's quantiles for each.
+        """
+        values, mask = patchify(target[None, :], self._patch_len)
+        ctx, ctx_mask = self._to_device(values, mask)
+        freq_ids, scalings = self._freq_tensors(freq, 1)
+
+        if engine == "cached":
+            if self._engine is None:
+                self._engine = CachedUnivariateEngine(self.model)
+            eng = self._engine
+            first = eng.begin(
+                ctx,
+                ctx_mask,
+                freq_ids,
+                scalings,
+                n_paths=n_paths,
+                max_patches=ctx.shape[1] + (n_steps - 1) * self._output_patches,
+            )
+
+            def advance(block: np.ndarray) -> np.ndarray:
+                patches = block.reshape(n_paths, self._output_patches, self._patch_len)
+                new = torch.from_numpy(np.ascontiguousarray(patches))
+                qf = eng.extend(new.to(self.device, dtype=torch.float32))
+                return qf.float().cpu().numpy()
+
+        else:
+            first = self._last_patch_qf(ctx, ctx_mask, freq_ids, scalings)
+            paths = np.repeat(target[None, :], n_paths, axis=0)
+
+            def advance(block: np.ndarray) -> np.ndarray:
+                nonlocal paths
+                paths = np.concatenate([paths, block], axis=1)
+                inputs = self._to_device(*patchify(paths, self._patch_len))
+                qf = self._last_patch_qf(*inputs, *self._freq_tensors(freq, n_paths))
+                return qf.float().cpu().numpy()
+
+        return np.sort(first[0].float().cpu().numpy(), axis=0), advance
 
     def _freq_tensors(self, freq: str, n: int):
         fid, scale = freq_id(freq)
@@ -736,6 +944,63 @@ def _unit_scale_affine(target: np.ndarray, floor: float) -> tuple[float, float] 
         return None
 
     return float(np.mean(finite)), 1.0 / dev
+
+
+def _half_window(target: np.ndarray, context_length: int | None) -> int | None:
+    """Length of the second, shorter context in ``"accurate"`` mode, if it earns one.
+
+    A long window sees slow seasonality; a short one reacts to a recent change of
+    level or volatility. But a short window that is mostly missing or flat knows
+    less than the long one rather than something different, and averaging it in
+    can ruin a good forecast: a series whose sensor has been offline for the
+    whole window would be pulled halfway to zero. Such windows are skipped.
+    """
+    half = (context_length or target.shape[-1]) // 2
+    if half < _MIN_HALF_WINDOW or target.shape[-1] <= half:
+        return None
+    recent = target[-half:]
+    observed = recent[np.isfinite(recent)]
+    if observed.size < _MIN_OBSERVED * half or not np.ptp(observed) > 0:
+        return None
+    return half
+
+
+def _shorten_trailing_gap(target: np.ndarray, context_length: int | None) -> np.ndarray:
+    """Keep a long outage at the end of a series from hiding the whole series.
+
+    If the last ``context_length`` points are (almost) all missing, the window
+    tells the model neither the level nor the scale of the series, and it
+    forecasts zero however much was observed before. Shorten the outage to half
+    the window, so that the last observations fill the other half. With no data
+    on either side of a gap that long, its exact length carries no information
+    worth keeping. A series that is merely sparse, or short of points because the
+    window is small, is left alone.
+    """
+    row = target[0] if target.ndim == 2 else target
+    if not context_length or row.size <= context_length:
+        return target
+    seen = np.flatnonzero(np.isfinite(row))
+    in_window = np.count_nonzero(seen >= row.size - context_length)
+    enough = min(_MIN_WINDOW_POINTS, max(context_length // 8, 1))
+    if in_window >= enough or in_window == seen.size:
+        return target
+
+    half = context_length // 2
+    if row.size - 1 - seen[-1] <= half:
+        return target
+    latest = row[: seen[-1] + 1][-half:]
+    window = target[..., -context_length:].copy()
+    row = window[0] if window.ndim == 2 else window
+    row[:] = np.nan
+    row[: latest.size] = latest
+    return window
+
+
+def _has_zero_floor(observed: np.ndarray) -> bool:
+    """Whether a history shows that its series cannot go below zero."""
+    if observed.size == 0 or observed.min() < 0:
+        return False
+    return bool(np.mean(observed == 0) >= _MIN_ZEROS)
 
 
 def _broadcast_freq(freq: str | Sequence[str] | None, n: int) -> list[str]:

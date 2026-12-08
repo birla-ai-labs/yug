@@ -210,6 +210,29 @@ class PredictionConfig:
         ``"left"`` keeps the forecast origin on the final real observation and
         is the only side you should normally use; ``"right"`` places the origin
         ``pad_len`` steps past the last real point.
+
+    ``mode``
+        ``"standard"`` (default) is the decoding the published scores were
+        produced with. ``"accurate"`` reads the same network more carefully, for
+        roughly twice the compute on long histories:
+
+        * the first ``output_dim`` steps are the model's own quantiles rather
+          than an estimate of them from sampled paths;
+        * later steps sample the predicted band evenly, with tails that join it
+          continuously;
+        * a history longer than half of ``context_length`` is also forecast from
+          its most recent half-window, which is blended in with a quarter of the
+          weight;
+        * with covariates, steps past the first block roll forward on the target
+          alone instead of filling the unknown covariates with target values;
+        * a series that repeatedly sits at zero and never goes below it is not
+          forecast below zero (see ``non_negative``).
+
+    ``non_negative``
+        Whether the forecast is cut off at zero. ``True`` always, ``False``
+        never. ``None`` (default) decides per series in ``"accurate"`` mode, from
+        whether the history shows zero to be a floor, and is ``False`` in
+        ``"standard"`` mode.
     """
 
     context_length: int | None = 2048
@@ -219,8 +242,12 @@ class PredictionConfig:
     pad_side: str = "left"
     seed: int = 0
     quantile_levels: list[float] | None = None
+    mode: str = "standard"
+    non_negative: bool | None = None
 
     def __post_init__(self) -> None:
+        if self.mode not in ("standard", "accurate"):
+            raise ValueError(f"mode must be 'standard' or 'accurate', got {self.mode!r}")
         if self.engine not in ("cached", "exact"):
             raise ValueError(f"engine must be 'cached' or 'exact', got {self.engine!r}")
         if self.pad_side not in ("left", "right"):

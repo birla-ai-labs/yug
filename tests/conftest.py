@@ -53,6 +53,17 @@ def staged_checkpoint(tmp_path_factory, tiny_model, tiny_config):
     return out
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _warm_up(staged_checkpoint, series) -> None:
+    """Spend the process's first forecast before any test compares one bit for bit.
+
+    While its threads start up, torch may round that first one differently.
+    """
+    warm = YugPipeline.from_pretrained(staged_checkpoint, device_map="cpu")
+    for engine in ("exact", "cached"):
+        warm.predict(series, 40, num_samples=12, engine=engine)
+
+
 @pytest.fixture
 def pipeline(staged_checkpoint) -> YugPipeline:
     return YugPipeline.from_pretrained(staged_checkpoint, device_map="cpu")
