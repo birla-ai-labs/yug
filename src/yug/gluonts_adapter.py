@@ -65,6 +65,8 @@ class YugPredictor:
         seed: int = 0,
         target_index: int = 0,
         lead_time: int = 0,
+        mode: str | None = None,
+        non_negative: bool | None = None,
     ) -> None:
         self.pipeline = pipeline
         self.freq = str(freq)
@@ -76,6 +78,9 @@ class YugPredictor:
         self.pad_side = pad_side
         self.seed = int(seed)
         self.target_index = int(target_index)
+        # None defers to the pipeline's own defaults.
+        self.mode = mode
+        self.non_negative = non_negative
 
         self.quantile_levels: list[float] = list(pipeline.quantile_levels)
         self.quantile_keys = [str(q) for q in self.quantile_levels]
@@ -154,6 +159,8 @@ class YugPredictor:
                 engine=self.engine,
                 pad_side=self.pad_side,
                 seed=rng,
+                mode=self.mode,
+                non_negative=self.non_negative,
             )
 
             seq_len = target.shape[-1] if target.ndim == 2 else len(target)

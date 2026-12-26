@@ -148,6 +148,19 @@ predictor = YugPredictor.from_pretrained(
 forecasts = list(predictor.predict(dataset))
 ```
 
+### 5. Accurate mode
+
+```python
+forecast = pipeline.predict(context, prediction_length=48, mode="accurate")
+```
+
+The same model, decoded more carefully: less sampling noise, and for histories
+longer than 1024 points a second forecast, from the most recent 1024 alone, is
+blended in with a quarter of the weight. It takes about twice as long on long
+histories. The default, `mode="standard"`, is unchanged.
+
+`YugPredictor` takes the same `mode` argument.
+
 ---
 
 ## Examples

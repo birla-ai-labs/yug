@@ -13,6 +13,7 @@ import re
 from collections.abc import Sequence
 
 import numpy as np
+from scipy.special import ndtr, ndtri
 from scipy.stats import norm
 
 __all__ = [
@@ -21,6 +22,8 @@ __all__ = [
     "pad_to_patch_multiple",
     "patchify",
     "QuantileSampler",
+    "stratified_uniforms",
+    "mix_quantile_bands",
     "FREQ_CORE",
 ]
 
@@ -53,6 +56,14 @@ _PANDAS_TO_MODEL = {
     "BA": "A",
     "BAS": "A",
 }
+
+
+# Draws closer to 0 or 1 than this are read as this far out: 4.75 standard
+# deviations, so an extreme draw cannot throw a rollout path to infinity.
+_MIN_TAIL = 1e-6
+
+# Halvings of the bracket in mix_quantile_bands; well past float32 resolution.
+_BISECTIONS = 40
 
 
 def normalize_freq(freq: str | None) -> str:
@@ -168,15 +179,21 @@ class QuantileSampler:
 
     This is inherited from the reference implementation and is preserved here
     deliberately: changing it would silently move every previously published
-    forecast. Treat it as a known limitation of the extreme quantiles, not as
-    something to patch locally.
+    forecast. ``tails="pinned"`` is the opt-in alternative: each tail starts at
+    the outermost predicted quantile and takes its spread from the adjacent
+    quantile interval, so draws are continuous and monotone in ``u``.
 
     Vectorised across paths and timesteps. The float64 promotions below are not
     incidental: they reproduce ``np.interp``'s internal precision, which makes
     this bit-for-bit identical to the scalar reference implementation.
     """
 
-    def __init__(self, quantile_levels: Sequence[float]) -> None:
+    def __init__(
+        self, quantile_levels: Sequence[float], *, tails: str = "gaussian"
+    ) -> None:
+        if tails not in ("gaussian", "pinned"):
+            raise ValueError(f"tails must be 'gaussian' or 'pinned', got {tails!r}")
+        self.tails = tails
         levels = [float(q) for q in quantile_levels]
         if list(levels) != sorted(levels):
             raise ValueError(f"quantile_levels must be ascending, got {levels}")
@@ -230,6 +247,10 @@ class QuantileSampler:
                 vals[at_hi] = qf64[rows[at_hi], n_q - 1]
             res[idx] = vals.astype(np.float32)
 
+        if self.tails == "pinned":
+            self._pinned_tails(res, qf, us)
+            return res
+
         idx = np.nonzero(~interior)[0]
         if idx.size:
             median = qf[idx, self.median_idx]
@@ -237,3 +258,90 @@ class QuantileSampler:
             res[idx] = (median + norm.ppf(us[idx])[:, None] * sigma).astype(np.float32)
 
         return res
+
+    def _pinned_tails(self, res: np.ndarray, qf: np.ndarray, us: np.ndarray) -> None:
+        """Fill the rows of ``res`` whose ``u`` lies outside the predicted band."""
+        z = ndtri(self.levels)
+        z_us = ndtri(np.clip(us, _MIN_TAIL, 1.0 - _MIN_TAIL))
+        # (rows in this tail, outermost quantile, its inner neighbour)
+        for rows, edge, inner in (
+            (us < self.levels[0], 0, 1),
+            (us > self.levels[-1], -1, -2),
+        ):
+            idx = np.nonzero(rows)[0]
+            if idx.size:
+                q_edge = qf[idx, edge].astype(np.float64)
+                sigma = (q_edge - qf[idx, inner]) / (z[edge] - z[inner])
+                res[idx] = q_edge + (z_us[idx] - z[edge])[:, None] * sigma
+
+
+def stratified_uniforms(n: int, rng: np.random.Generator) -> np.ndarray:
+    """``n`` uniforms, exactly one in each ``1/n`` slice of ``[0, 1)``, shuffled.
+
+    Each one is still uniform on its own, so sampling with them is unbiased; what
+    goes away is the clumping of independent draws, and with it most of the Monte
+    Carlo noise in a quantile estimated from them.
+    """
+    return (rng.permutation(n) + rng.random(n)) / n
+
+
+def mix_quantile_bands(
+    bands: np.ndarray,
+    quantile_levels: Sequence[float],
+    weights: Sequence[float] | None = None,
+) -> np.ndarray:
+    """Combine ``K`` forecasts of one series, ``(K, Q, T) -> (Q, T)``.
+
+    ``weights`` says how much each forecast counts, equally by default.
+
+    Averages the forecast *distributions*, not the quantiles: where the forecasts
+    disagree the result widens to cover both, instead of reporting a narrow band
+    around a midpoint neither of them predicted.
+
+    Each band is read as the CDF that :class:`QuantileSampler` draws from with
+    pinned tails. A quantile of the mixture always lies between the smallest and
+    the largest of the components' own quantiles at that level, so it is found by
+    bisection from that bracket; where the forecasts agree it is already exact.
+    """
+    qf = np.sort(np.asarray(bands, dtype=np.float64), axis=1)
+    levels = np.asarray(quantile_levels, dtype=np.float64)
+    if qf.ndim != 3 or qf.shape[1] != levels.size:
+        raise ValueError(
+            f"bands must be (n_forecasts, {levels.size}, horizon), got {qf.shape}"
+        )
+    if qf.shape[0] == 0 or levels.size < 2:
+        raise ValueError("need at least one forecast and two quantile levels to mix")
+    share = np.ones(len(qf)) if weights is None else np.asarray(weights, dtype=float)
+    positive = np.isfinite(share) & (share > 0)
+    if share.shape != (len(qf),) or not positive.all():
+        raise ValueError(f"weights must be {len(qf)} positive numbers, got {weights!r}")
+    share = share / share.sum()
+
+    z = ndtri(levels)
+    bottom, top = qf[:, None, 0], qf[:, None, -1]  # (K, 1, T)
+    sigma_lo = (qf[:, None, 1] - bottom) / (z[1] - z[0])
+    sigma_hi = (top - qf[:, None, -2]) / (z[-1] - z[-2])
+    left, right = qf[:, None, :-1], qf[:, None, 1:]  # (K, 1, Q - 1, T)
+    width = right - left
+    steps = np.diff(levels)[:, None]
+
+    def mixture_cdf(y: np.ndarray) -> np.ndarray:
+        """``y`` is ``(Q, T)``, one candidate value per level and step."""
+        y_knots = y[None, :, None]  # (1, Q, 1, T)
+        # A zero-width interval is a point mass: the CDF jumps when y reaches it.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            frac = np.where(
+                width > 0, np.clip((y_knots - left) / width, 0.0, 1.0), y_knots >= left
+            )
+            cdf = levels[0] + (frac * steps).sum(axis=2)
+            lower = np.where(sigma_lo > 0, ndtr(z[0] + (y - bottom) / sigma_lo), 0.0)
+            upper = np.where(sigma_hi > 0, ndtr(z[-1] + (y - top) / sigma_hi), 1.0)
+        cdf = np.where(y < bottom, lower, np.where(y > top, upper, cdf))
+        return np.tensordot(share, cdf, axes=1)
+
+    lo, hi = qf.min(axis=0), qf.max(axis=0)
+    for _ in range(_BISECTIONS):
+        mid = 0.5 * (lo + hi)
+        short = mixture_cdf(mid) < levels[:, None]
+        lo, hi = np.where(short, mid, lo), np.where(short, hi, mid)
+    return np.maximum.accumulate(hi, axis=0).astype(np.float32)
