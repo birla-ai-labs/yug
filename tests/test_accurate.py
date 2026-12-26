@@ -247,15 +247,39 @@ def test_a_failing_second_window_cannot_sink_the_forecast(pipeline, long_series)
     assert np.array_equal(accurate(pipeline, long_series, 16)[0], expected)
 
 
-def test_a_failing_accurate_decode_falls_back_to_standard(pipeline, series):
-    def broken(target, freq, n_steps, n_paths, engine, rng):
-        return np.full((3, n_steps * pipeline._output_len), np.nan, np.float32)
+@pytest.mark.parametrize("non_negative", [None, True, False])
+@pytest.mark.parametrize("covariates", [False, True])
+def test_a_failing_accurate_decode_is_standard_mode(
+    pipeline, long_series, covariates, non_negative
+):
+    """Not blended, not clipped unless asked to be, and the same draws."""
+    original = pipeline._decode_accurate
+    sales = np.random.default_rng(0).poisson(0.3, 1600).astype(np.float32)
+    options = {"num_samples": 8, "context_length": WINDOW, "non_negative": non_negative}
 
-    pipeline._decode_accurate = broken
-    values = accurate(pipeline, series, 40)
-    standard = pipeline.predict(series, 40, num_samples=400, seed=0).values
-    assert np.isfinite(values).all()
-    assert np.abs(values[0, 1] - standard[0, 1]).mean() < 1.0
+    for x in (long_series, sales):
+        assert _half_window(x, WINDOW) is not None  # there is one to blend in
+        context = [np.stack([x, np.roll(x, 3)])] if covariates else x
+        failures = iter([True])
+
+        def fails_once(*args, failures=failures):
+            band = original(*args)
+            return band * np.nan if next(failures, False) else band
+
+        pipeline._decode_accurate = fails_once
+        got = pipeline.predict(context, 40, mode="accurate", seed=0, **options).values
+        assert next(failures, None) is None  # the failure did happen
+        expected = pipeline.predict(context, 40, seed=0, **options).values
+        assert np.array_equal(got, expected)
+
+
+def test_the_fallback_does_not_clip_a_series_with_a_zero_floor(pessimist):
+    pessimist._decode_accurate = lambda target, freq, n_steps, *_: np.full(
+        (3, n_steps * pessimist._output_len), np.nan, np.float32
+    )
+    assert _has_zero_floor(SALES)
+    assert (accurate(pessimist, SALES, 40) < 0).any()
+    assert (accurate(pessimist, SALES, 40, non_negative=True) >= 0).all()
 
 
 def test_an_outage_after_unusable_values_still_gets_a_forecast(pipeline):
@@ -308,10 +332,44 @@ def test_shorten_trailing_gap_keeps_the_latest_observations(long_series):
     assert np.array_equal(out[:500], x[:500])
     assert np.isnan(out[500:]).all()
 
-    stack = np.stack([x, long_series])  # covariates stay where they were
-    out = _shorten_trailing_gap(stack, WINDOW)
-    assert np.array_equal(out[0, :500], x[:500])
-    assert np.array_equal(out[1], long_series[-WINDOW:])
+    stack = np.stack([x, long_series])
+    both = _shorten_trailing_gap(stack, WINDOW)
+    assert np.array_equal(both[0], out, equal_nan=True)  # the target is treated alike
+
+
+@pytest.mark.parametrize("observed", [1, 300, 1086, 1087, 1088, 1700])
+@pytest.mark.parametrize("window", [2, 3, 1023, 1024, 2047, 2048])
+def test_shorten_trailing_gap_keeps_covariates_aligned(observed, window):
+    """Every channel holds its own time index, so a shifted one is easy to spot."""
+    time = np.arange(3072, dtype=np.float32)
+    stack = np.stack([time, time, time])
+    stack[0, observed:] = np.nan
+    out = _shorten_trailing_gap(stack, window)[:, -window:]
+
+    seen = np.isfinite(out[0])
+    assert out.shape == (3, window)
+    assert np.array_equal(out[0, seen], out[1, seen])
+    assert np.array_equal(out[1], out[2])
+    assert (np.diff(out[1]) > 0).all()  # in order, no time step twice
+    assert out[1, -1] == time[-1]  # and up to the forecast origin
+    if window == 2048:
+        assert np.count_nonzero(seen) == {1: 1, 300: 300, 1086: 1024, 1087: 1024}.get(
+            observed, observed - 1024
+        )
+
+
+@pytest.mark.parametrize("window", [1, 2, 3])
+def test_a_tiny_window_with_an_outage(pipeline, window):
+    x = np.array([10.0, 20.0, 30.0, np.nan, np.nan, np.nan], dtype=np.float32)
+    stack = np.stack([x, np.arange(6, dtype=np.float32)])
+    for context in (x, stack):
+        out = _shorten_trailing_gap(context, window)
+        if window == 1:  # no half to bring anything into
+            assert out is context
+        else:
+            assert out.shape[-1] == window
+        values = accurate(pipeline, [context], 40, context_length=window)
+        assert np.isfinite(values).all()
 
 
 # --------------------------------------------------------------- zero floor

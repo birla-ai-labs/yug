@@ -29,6 +29,7 @@ see :class:`~yug.configs.PredictionConfig`.
 
 from __future__ import annotations
 
+import copy
 import logging
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -413,7 +414,10 @@ class YugPipeline(BaseForecastPipeline):
         non_negative: bool | None,
     ) -> np.ndarray:
         """One series -> ``(n_quantiles, horizon)``."""
+        standard_rng = rng
         if accurate:
+            # Where standard mode would start drawing, in case it is needed below.
+            standard_rng = copy.deepcopy(rng)
             # How many draws a series needs depends on how many windows it is
             # forecast from. A generator of its own keeps that from shifting
             # every later series in the call.
@@ -465,9 +469,7 @@ class YugPipeline(BaseForecastPipeline):
             level = max(finite[-1], 0.0) if non_negative else finite[-1]
             return np.full((self._n_quantiles, horizon), level, dtype=np.float32)
 
-        def forecast_from(
-            x: np.ndarray, window: int | None, *, accurate: bool = accurate
-        ) -> np.ndarray:
+        def forecast_from(x: np.ndarray, window: int | None) -> np.ndarray:
             return self._predict_window(
                 x,
                 freq,
@@ -488,8 +490,11 @@ class YugPipeline(BaseForecastPipeline):
 
         band = forecast_from(target, context_length)
         if accurate and not np.isfinite(band).all():
-            # Whatever went wrong, do no worse than standard mode.
-            band = forecast_from(original, context_length, accurate=False)
+            # Whatever went wrong, do no worse than standard mode: from here on
+            # this *is* standard mode, with its draws and without the half-window
+            # or the automatic zero floor.
+            accurate, rng = False, standard_rng
+            band = forecast_from(original, context_length)
         half = _half_window(channel, context_length) if accurate else None
         if half is not None:
             recent = forecast_from(target, half)
@@ -975,10 +980,13 @@ def _shorten_trailing_gap(target: np.ndarray, context_length: int | None) -> np.
     on either side of a gap that long, its exact length carries no information
     worth keeping. A series that is merely sparse, or short of points because the
     window is small, is left alone.
+
+    With covariates the same time steps are cut from every channel, so each column
+    of the result is still one moment in time.
     """
     row = target[0] if target.ndim == 2 else target
-    if not context_length or row.size <= context_length:
-        return target
+    if not context_length or context_length < 2 or row.size <= context_length:
+        return target  # a window of one point has no half to fill
     seen = np.flatnonzero(np.isfinite(row))
     in_window = np.count_nonzero(seen >= row.size - context_length)
     enough = min(_MIN_WINDOW_POINTS, max(context_length // 8, 1))
@@ -988,11 +996,11 @@ def _shorten_trailing_gap(target: np.ndarray, context_length: int | None) -> np.
     half = context_length // 2
     if row.size - 1 - seen[-1] <= half:
         return target
-    latest = row[: seen[-1] + 1][-half:]
-    window = target[..., -context_length:].copy()
-    row = window[0] if window.ndim == 2 else window
-    row[:] = np.nan
-    row[: latest.size] = latest
+    latest = target[..., : seen[-1] + 1][..., -half:]
+    n_latest = latest.shape[-1]
+    outage = target[..., n_latest - context_length :]
+    window = np.concatenate([latest, outage], axis=-1)
+    (window[0] if window.ndim == 2 else window)[n_latest:] = np.nan
     return window
 
 
