@@ -111,7 +111,7 @@ print(forecast.to_dataframe().head())
 ```
 
 > **Note**
-> - `num_samples`: trajectories drawn to estimate the quantile band. More samples give smoother, more accurate quantiles but run slower; the default is `100`. On CPU, a lower value (e.g. `30`) is usually a good trade-off.
+> - `num_samples`: trajectories drawn to estimate the quantile band beyond the first 64 steps. More samples give smoother, more accurate quantiles but run slower; the default is `100`. On CPU, a lower value (e.g. `30`) is usually a good trade-off.
 
 ### 2. Several series at once
 
@@ -147,6 +147,21 @@ predictor = YugPredictor.from_pretrained(
 )
 forecasts = list(predictor.predict(dataset))
 ```
+
+### 5. Accurate mode
+
+```python
+forecast = pipeline.predict(context, prediction_length=48, mode="accurate")
+```
+
+Accurate mode uses the same model and the same weights, with a more careful
+decoding procedure that makes better use of long histories. It takes about
+twice as long when the history is long.
+
+If you do not set `mode`, Yug uses `mode="standard"`. The GIFT-Eval results we
+report use `mode="accurate"`.
+
+`YugPredictor` takes the same `mode` argument.
 
 ---
 

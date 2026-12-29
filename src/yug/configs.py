@@ -210,6 +210,34 @@ class PredictionConfig:
         ``"left"`` keeps the forecast origin on the final real observation and
         is the only side you should normally use; ``"right"`` places the origin
         ``pad_len`` steps past the last real point.
+
+    ``mode``
+        Both modes decode the same network the same way:
+
+        * the first ``output_dim`` steps are the model's own quantiles rather
+          than an estimate of them from sampled paths;
+        * later steps sample the predicted band evenly, with tails that join it
+          continuously;
+        * with covariates, the unknown covariates past the forecast origin are
+          never filled with target values;
+        * a long outage at the end of the history is shortened, so the last
+          observations still reach the context window;
+        * a series that repeatedly sits at zero and never goes below it is not
+          forecast below zero (see ``non_negative``).
+
+        ``"accurate"``, which the reported GIFT-Eval scores use, adds one step,
+        for roughly twice the compute on long histories: a history longer than
+        half of ``context_length`` is also forecast from its most recent
+        half-window, which is blended in with a quarter of the weight.
+
+        ``"standard"`` is the default. Up to version 0.1.2 it sampled the first
+        block too, filled covariates with target values and had no zero floor;
+        ``yug==0.1.2`` reproduces those forecasts.
+
+    ``non_negative``
+        Whether the forecast is cut off at zero. ``True`` always, ``False``
+        never. ``None`` (default) decides per series, in either mode, from
+        whether the history shows zero to be a floor.
     """
 
     context_length: int | None = 2048
@@ -219,8 +247,12 @@ class PredictionConfig:
     pad_side: str = "left"
     seed: int = 0
     quantile_levels: list[float] | None = None
+    mode: str = "standard"
+    non_negative: bool | None = None
 
     def __post_init__(self) -> None:
+        if self.mode not in ("standard", "accurate"):
+            raise ValueError(f"mode must be 'standard' or 'accurate', got {self.mode!r}")
         if self.engine not in ("cached", "exact"):
             raise ValueError(f"engine must be 'cached' or 'exact', got {self.engine!r}")
         if self.pad_side not in ("left", "right"):

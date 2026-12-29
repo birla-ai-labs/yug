@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 import torch
 
+import yug.pipeline
 from yug import QuantileForecast, YugConfig, YugPipeline
 from yug.pipeline import _unit_scale_affine
 
@@ -112,7 +113,7 @@ def test_cached_engine_handles_interior_gaps(pipeline, series, tiny_config, monk
         raise AssertionError("cached rollout fell back to the exact engine")
 
     exact = pipeline.predict(gappy, 40, num_samples=16, seed=0, engine="exact").values
-    monkeypatch.setattr(pipeline, "_rollout_exact", no_fallback)
+    monkeypatch.setattr(pipeline, "_last_patch_qf", no_fallback)
     cached = pipeline.predict(gappy, 40, num_samples=16, seed=0, engine="cached").values
     assert np.isfinite(cached).all()
     scale = np.abs(exact).mean()
@@ -328,13 +329,13 @@ def _covariate_stack(series):
 def test_only_the_target_is_ever_rescaled(pipeline, series):
     """A near-constant covariate must not set the scale of the whole stack."""
     seen: list[np.ndarray] = []
-    original = pipeline._rollout_multivariate
+    original = pipeline._decode
 
-    def spy(target, freq, n_steps, n_paths, rng):
+    def spy(target, *args):
         seen.append(target.copy())
-        return original(target, freq, n_steps, n_paths, rng)
+        return original(target, *args)
 
-    pipeline._rollout_multivariate = spy
+    pipeline._decode = spy
     stack = _covariate_stack(series)
     stack[3] += 1e-7 * np.sin(np.arange(stack.shape[1]))  # constant + jitter
     pipeline.predict([stack], 8, num_samples=2, seed=0)
@@ -345,13 +346,13 @@ def test_only_the_target_is_ever_rescaled(pipeline, series):
 
 def test_tiny_target_is_rescaled_but_its_covariates_are_not(pipeline, series):
     seen: list[np.ndarray] = []
-    original = pipeline._rollout_multivariate
+    original = pipeline._decode
 
-    def spy(target, freq, n_steps, n_paths, rng):
+    def spy(target, *args):
         seen.append(target.copy())
-        return original(target, freq, n_steps, n_paths, rng)
+        return original(target, *args)
 
-    pipeline._rollout_multivariate = spy
+    pipeline._decode = spy
     stack = _covariate_stack(series)
     stack[0] *= 1e-6
     pipeline.predict([stack], 8, num_samples=2, seed=0)
@@ -400,7 +401,11 @@ def test_covariate_rollout_encodes_the_shared_context_once(pipeline, series):
 
     calls.clear()
     pipeline.predict([stack], 2 * horizon, num_samples=25, seed=0)
-    assert calls == [1, 25]  # paths diverge after step 0
+    # PENDING ABLATION: keep the branch of the rule that wins.
+    if yug.pipeline._COVARIATE_FUTURE == "masked":
+        assert calls == [1, 25]  # paths diverge after step 0
+    else:
+        assert calls == [1]  # past step 0 the paths roll on the target alone
 
 
 # ------------------------------------------------------ all-missing contexts
