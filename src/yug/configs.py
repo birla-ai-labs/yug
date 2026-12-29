@@ -212,27 +212,33 @@ class PredictionConfig:
         ``pad_len`` steps past the last real point.
 
     ``mode``
-        ``"standard"`` (default) is the decoding the published scores were
-        produced with. ``"accurate"`` reads the same network more carefully, for
-        roughly twice the compute on long histories:
+        Both modes decode the same network the same way:
 
         * the first ``output_dim`` steps are the model's own quantiles rather
           than an estimate of them from sampled paths;
         * later steps sample the predicted band evenly, with tails that join it
           continuously;
-        * a history longer than half of ``context_length`` is also forecast from
-          its most recent half-window, which is blended in with a quarter of the
-          weight;
-        * with covariates, steps past the first block roll forward on the target
-          alone instead of filling the unknown covariates with target values;
+        * with covariates, the unknown covariates past the forecast origin are
+          never filled with target values;
+        * a long outage at the end of the history is shortened, so the last
+          observations still reach the context window;
         * a series that repeatedly sits at zero and never goes below it is not
           forecast below zero (see ``non_negative``).
 
+        ``"accurate"``, which the reported GIFT-Eval scores use, adds one step,
+        for roughly twice the compute on long histories: a history longer than
+        half of ``context_length`` is also forecast from its most recent
+        half-window, which is blended in with a quarter of the weight.
+
+        ``"standard"`` is the default. Before version 0.2.0 it sampled the first
+        block too, filled covariates with target values and had no zero floor;
+        ``yug==0.1.2``
+        reproduces those forecasts.
+
     ``non_negative``
         Whether the forecast is cut off at zero. ``True`` always, ``False``
-        never. ``None`` (default) decides per series in ``"accurate"`` mode, from
-        whether the history shows zero to be a floor, and is ``False`` in
-        ``"standard"`` mode.
+        never. ``None`` (default) decides per series, in either mode, from
+        whether the history shows zero to be a floor.
     """
 
     context_length: int | None = 2048

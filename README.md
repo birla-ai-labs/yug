@@ -154,10 +154,12 @@ forecasts = list(predictor.predict(dataset))
 forecast = pipeline.predict(context, prediction_length=48, mode="accurate")
 ```
 
-The same model, decoded more carefully: less sampling noise, and for histories
-longer than 1024 points a second forecast, from the most recent 1024 alone, is
-blended in with a quarter of the weight. It takes about twice as long on long
-histories. The default, `mode="standard"`, is unchanged.
+Accurate mode uses the same model and the same weights, with a more careful
+decoding procedure that makes better use of long histories. It takes about
+twice as long when the history is long.
+
+If you do not set `mode`, Yug uses `mode="standard"`. The GIFT-Eval results we
+report use `mode="accurate"`.
 
 `YugPredictor` takes the same `mode` argument.
 

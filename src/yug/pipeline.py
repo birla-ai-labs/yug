@@ -11,10 +11,11 @@
 How a horizon longer than one block is produced
 -----------------------------------------------
 The network emits ``output_dim`` future points per forward pass, as a set of
-quantile levels. For a longer horizon the pipeline rolls forward: it draws
-``num_samples`` independent trajectories, each of which repeatedly samples a
-block from the predicted quantile band, appends the *sample* (not the median)
-to its own context, and forecasts again. The returned band is the empirical
+quantile levels. The first block of the forecast is that band itself. For a
+longer horizon the pipeline rolls forward: it draws ``num_samples``
+trajectories, each of which samples a block from the predicted band (the draws
+spread evenly over it), appends the *sample* (not the median) to its own
+context, and forecasts again. The band past the first block is the empirical
 quantile across those trajectories, so it accumulates rollout uncertainty
 rather than pretending each block is independent.
 
@@ -22,14 +23,13 @@ Feeding back the sample rather than the median matters: a median-feedback
 rollout collapses toward a smooth line and reports a band far too narrow to be
 honest about multi-block uncertainty.
 
-That is ``mode="standard"``, the default. ``mode="accurate"`` is an opt-in that
-decodes the same network with less sampling noise and from two context lengths;
-see :class:`~yug.configs.PredictionConfig`.
+A series that repeatedly sits at zero and never goes below it is not forecast
+below zero. That is ``mode="standard"``, the default. ``mode="accurate"`` adds a
+second forecast from a shorter context; see :class:`~yug.configs.PredictionConfig`.
 """
 
 from __future__ import annotations
 
-import copy
 import logging
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -61,6 +61,12 @@ logger = logging.getLogger(__name__)
 # it well clear of the band where attenuation first becomes measurable.
 _SCALE_MARGIN = 100.0
 
+# How covariates are filled past the forecast origin, where they are unknown.
+# "target": they condition the first block, then each path rolls forward on the
+# target alone. "masked": they are kept, and marked missing (NaN) past the origin.
+# PENDING ABLATION: one of the two is removed before release.
+_COVARIATE_FUTURE = "target"
+
 # Contexts per forward pass in the covariate rollout. Fixed, so a forecast never
 # depends on ``num_samples`` or on which call built the cached forecaster.
 _MULTIVARIATE_BATCH = 32
@@ -80,7 +86,7 @@ _HALF_WINDOW_WEIGHT = 0.25
 # forecast from, and older observations are brought into it.
 _MIN_WINDOW_POINTS = 64
 
-# "accurate" mode: zero counts as a floor when the history never goes below it
+# Zero counts as a floor when the history never goes below it
 # and at least this share of it sits exactly on it. Merely being positive so far
 # is not enough: a declining series would be cut off at zero just as it crosses.
 _MIN_ZEROS = 0.05
@@ -112,7 +118,6 @@ class YugPipeline(BaseForecastPipeline):
         self.defaults = prediction_config or PredictionConfig()
 
         self.quantile_levels: list[float] = list(config.quantiles)
-        self._sampler = QuantileSampler(self.quantile_levels)
         self._pinned_sampler = QuantileSampler(self.quantile_levels, tails="pinned")
 
         self._patch_len = config.patch_len
@@ -334,14 +339,15 @@ class YugPipeline(BaseForecastPipeline):
             left advanced, so one stream can span several calls.
 
         ``mode``
-            ``"standard"`` or ``"accurate"``. The default, ``"standard"``, is the
-            decoding behind the published scores; ``"accurate"`` is slower and
-            scores better. See :class:`~yug.configs.PredictionConfig`.
+            ``"standard"`` (the default) or ``"accurate"``, which adds a second
+            forecast from a shorter context: slower, scores better, and the mode
+            behind the reported GIFT-Eval scores. See
+            :class:`~yug.configs.PredictionConfig`.
 
         ``non_negative``
             ``True`` cuts the forecast off at zero, ``False`` never does. By
-            default only ``"accurate"`` mode does so, and only for a series whose
-            history shows zero to be a floor.
+            default it is cut off only for a series whose history shows zero to
+            be a floor.
 
         Returns a :class:`~yug.base.QuantileForecast` of shape
         ``(n_series, n_quantiles, prediction_length)``.
@@ -414,14 +420,10 @@ class YugPipeline(BaseForecastPipeline):
         non_negative: bool | None,
     ) -> np.ndarray:
         """One series -> ``(n_quantiles, horizon)``."""
-        standard_rng = rng
-        if accurate:
-            # Where standard mode would start drawing, in case it is needed below.
-            standard_rng = copy.deepcopy(rng)
-            # How many draws a series needs depends on how many windows it is
-            # forecast from. A generator of its own keeps that from shifting
-            # every later series in the call.
-            rng = np.random.default_rng(int(rng.integers(2**63)))
+        # How many draws a series needs depends on how many windows it is
+        # forecast from. A generator of its own keeps that from shifting every
+        # later series in the call.
+        rng = np.random.default_rng(int(rng.integers(2**63)))
 
         multivariate = target.ndim == 2
         if target.shape[-1] == 0:
@@ -480,21 +482,18 @@ class YugPipeline(BaseForecastPipeline):
                 engine=engine,
                 pad_side=pad_side,
                 rng=rng,
-                accurate=accurate,
             )
 
-        original = target
-        if accurate:
-            target = _shorten_trailing_gap(target, context_length)
-            channel = target[0] if multivariate else target
-
-        band = forecast_from(target, context_length)
-        if accurate and not np.isfinite(band).all():
-            # Whatever went wrong, do no worse than standard mode: from here on
-            # this *is* standard mode, with its draws and without the half-window
-            # or the automatic zero floor.
-            accurate, rng = False, standard_rng
-            band = forecast_from(original, context_length)
+        shortened = _shorten_trailing_gap(target, context_length)
+        band = forecast_from(shortened, context_length)
+        if shortened is not target and not np.isfinite(band).all():
+            # The observations brought back into the window can be the problem
+            # (values that overflow float32 statistics): forecast the window as
+            # it was rather than fail.
+            band = forecast_from(target, context_length)
+        else:
+            target = shortened
+        channel = target[0] if multivariate else target
         half = _half_window(channel, context_length) if accurate else None
         if half is not None:
             recent = forecast_from(target, half)
@@ -507,7 +506,7 @@ class YugPipeline(BaseForecastPipeline):
                 )
 
         if non_negative is None:
-            non_negative = accurate and _has_zero_floor(finite)
+            non_negative = _has_zero_floor(finite)
         if non_negative:
             band = np.maximum(band, 0.0)
 
@@ -531,7 +530,6 @@ class YugPipeline(BaseForecastPipeline):
         engine: str,
         pad_side: str,
         rng: np.random.Generator,
-        accurate: bool,
     ) -> np.ndarray:
         """Forecast from the latest ``context_length`` points of one series."""
         multivariate = target.ndim == 2
@@ -563,27 +561,16 @@ class YugPipeline(BaseForecastPipeline):
         # masked out of attention and the normalisation statistics.
         target, _ = pad_to_patch_multiple(target, self._patch_len, pad_side)
 
-        if accurate:
-            band = self._decode_accurate(target, freq, n_steps, n_samples, engine, rng)
-            band = band[:, :horizon]
-        else:
-            if multivariate:
-                paths = self._rollout_multivariate(target, freq, n_steps, n_samples, rng)
-            elif engine == "cached":
-                paths = self._rollout_cached(target, freq, n_steps, n_samples, rng)
-            else:
-                paths = self._rollout_exact(target, freq, n_steps, n_samples, rng)
-
-            traj = paths[:, :horizon]
-            band = np.quantile(traj, self.quantile_levels, axis=0).astype(np.float32)
+        band = self._decode(target, freq, n_steps, n_samples, engine, rng)
+        band = band[:, :horizon]
 
         if affine is not None:
             offset, gain = affine
             band = (band / gain + offset).astype(np.float32)
         return band
 
-    # ------------------------------------------------------ accurate decoding
-    def _decode_accurate(
+    # -------------------------------------------------------------- decoding
+    def _decode(
         self,
         target: np.ndarray,
         freq: str,
@@ -592,28 +579,31 @@ class YugPipeline(BaseForecastPipeline):
         engine: str,
         rng: np.random.Generator,
     ) -> np.ndarray:
-        """``mode="accurate"``: ``(n_quantiles, n_steps * output_len)``.
+        """One context window -> ``(n_quantiles, n_steps * output_len)``.
 
         The first block is the quantile head itself; sampling it and measuring
         the samples' quantiles would only add noise. Later blocks have no head of
-        their own, so they are sampled as in the standard rollout, but evenly.
+        their own, so each path samples the band it is given, evenly, and rolls
+        forward on its own draw.
 
         Covariates are only observed up to the forecast origin. They condition
-        the first block; from there each path rolls forward on the target alone,
-        which beats inventing covariate values and is far cheaper.
+        the first block; past it they are never filled with invented values
+        (see ``_COVARIATE_FUTURE``).
         """
-        covariate_head = None
         if target.ndim == 2:
-            covariate_head = np.sort(self._multivariate_qf([target], freq)[0], axis=0)
+            head = np.sort(self._multivariate_qf([target], freq)[0], axis=0)
             if n_steps == 1:
-                return covariate_head
-            target = target[0]
-
-        head, advance = self._begin_univariate(target, freq, n_steps, n_paths, engine)
-        if covariate_head is not None:
-            head = covariate_head
-        if n_steps == 1:
-            return head
+                return head
+            if _COVARIATE_FUTURE == "masked":
+                advance = self._begin_masked_covariates(target, freq, n_paths)
+            else:
+                _, advance = self._begin_univariate(
+                    target[0], freq, n_steps, n_paths, engine
+                )
+        else:
+            head, advance = self._begin_univariate(target, freq, n_steps, n_paths, engine)
+            if n_steps == 1:
+                return head
 
         out = self._output_len
         sampled = np.empty((n_paths, n_steps * out), dtype=np.float32)
@@ -672,6 +662,29 @@ class YugPipeline(BaseForecastPipeline):
 
         return np.sort(first[0].float().cpu().numpy(), axis=0), advance
 
+    def _begin_masked_covariates(
+        self, target: np.ndarray, freq: str, n_paths: int
+    ) -> Callable[[np.ndarray], np.ndarray]:
+        """Like :meth:`_begin_univariate`'s ``advance``, keeping the covariates.
+
+        Each path appends its drawn block to the target row and NaN to every
+        covariate row, which the forecaster masks out per channel. The KV cache
+        is univariate-only, so every step re-runs the full forecaster.
+        """
+        n_covariates = target.shape[0] - 1
+        paths = [target] * n_paths
+
+        def advance(block: np.ndarray) -> np.ndarray:
+            nonlocal paths
+            missing = np.full((n_covariates, block.shape[1]), np.nan, dtype=np.float32)
+            paths = [
+                np.concatenate([p, np.vstack([block[i][None, :], missing])], axis=1)
+                for i, p in enumerate(paths)
+            ]
+            return self._multivariate_qf(paths, freq)
+
+        return advance
+
     def _freq_tensors(self, freq: str, n: int):
         fid, scale = freq_id(freq)
         return (
@@ -684,97 +697,6 @@ class YugPipeline(BaseForecastPipeline):
             torch.from_numpy(values).to(self.device, dtype=torch.float32),
             torch.from_numpy(mask).to(self.device),
         )
-
-    def _rollout_cached(
-        self,
-        target: np.ndarray,
-        freq: str,
-        n_steps: int,
-        n_paths: int,
-        rng: np.random.Generator,
-    ) -> np.ndarray:
-        """Encode the context once, then advance only the newly drawn patches."""
-        patch_len = self._patch_len
-        n_ctx_patches = target.shape[-1] // patch_len
-
-        values, mask = patchify(target[None, :], patch_len)
-        ctx, ctx_mask = self._to_device(values, mask)
-
-        # Patches with no observed value (all-NaN gaps) are handled inside the
-        # engine, exactly as the model's own forward treats them. They must not
-        # divert to the exact rollout: it runs the full model over the whole
-        # context for every path at every step, which is slow and, for a long
-        # context, does not fit in memory.
-        freq_ids, scalings = self._freq_tensors(freq, 1)
-
-        if self._engine is None:
-            self._engine = CachedUnivariateEngine(self.model)
-        eng = self._engine
-
-        max_patches = n_ctx_patches + (n_steps - 1) * self._output_patches
-        collected = np.empty((n_paths, n_steps * self._output_len), dtype=np.float32)
-
-        # Step 0: every path holds the identical context, so one forward pass
-        # serves them all. The paths only diverge through their sampled u.
-        qf_device = eng.begin(
-            ctx,
-            ctx_mask,
-            freq_ids,
-            scalings,
-            n_paths=n_paths,
-            max_patches=max_patches,
-        )
-        qf = np.broadcast_to(
-            np.sort(qf_device.float().cpu().numpy(), axis=1),
-            (n_paths, self._n_quantiles, self._output_len),
-        )
-
-        for step in range(n_steps):
-            if step:
-                qf = np.sort(qf_device.float().cpu().numpy(), axis=1)
-            us = rng.random(n_paths)
-            block = self._sampler(qf, us)
-            collected[:, step * self._output_len : (step + 1) * self._output_len] = block
-
-            if step < n_steps - 1:
-                new = torch.from_numpy(
-                    np.ascontiguousarray(
-                        block.reshape(n_paths, self._output_patches, self._patch_len)
-                    )
-                ).to(self.device, dtype=torch.float32)
-                qf_device = eng.extend(new)
-
-        return collected
-
-    def _rollout_exact(
-        self,
-        target: np.ndarray,
-        freq: str,
-        n_steps: int,
-        n_paths: int,
-        rng: np.random.Generator,
-    ) -> np.ndarray:
-        """Re-encode the full series each step, reproducing reference shapes."""
-        patch_len = self._patch_len
-        freq_ids, scalings = self._freq_tensors(freq, n_paths)
-
-        paths = np.repeat(target[None, :], n_paths, axis=0)
-        collected = np.empty((n_paths, n_steps * self._output_len), dtype=np.float32)
-
-        for step in range(n_steps):
-            values, mask = patchify(paths, patch_len)
-            inp, attn_mask = self._to_device(values, mask)
-            qf_device = self._last_patch_qf(inp, attn_mask, freq_ids, scalings)
-            qf = np.sort(qf_device.float().cpu().numpy(), axis=1)
-
-            us = rng.random(n_paths)
-            block = self._sampler(qf, us)
-            collected[:, step * self._output_len : (step + 1) * self._output_len] = block
-
-            if step < n_steps - 1:
-                paths = np.concatenate([paths, block], axis=1)
-
-        return collected
 
     def _last_patch_qf(self, inp, mask, freq_ids, scalings) -> torch.Tensor:
         """Forward pass, sliced to the final patch *on device* before the copy.
@@ -802,53 +724,6 @@ class YugPipeline(BaseForecastPipeline):
             b, self._output_patches, self._n_quantiles, self._patch_len
         )
         return last.permute(0, 2, 1, 3).reshape(b, self._n_quantiles, self._output_len)
-
-    def _rollout_multivariate(
-        self,
-        target: np.ndarray,
-        freq: str,
-        n_steps: int,
-        n_paths: int,
-        rng: np.random.Generator,
-    ) -> np.ndarray:
-        """Covariate-conditioned rollout.
-
-        The KV cache is univariate-only, so this re-runs the full forecaster
-        each step. Drawn blocks are tiled across every channel, which assumes
-        covariates track the target — good enough to extend the window, but the
-        reason covariate forecasts degrade faster with horizon than univariate
-        ones.
-
-        Step 0 runs the network once: every path holds the identical context, so
-        one forward pass serves them all and the paths only diverge through their
-        sampled ``u``. Later steps carry one distinct context per path and are
-        run in fixed-size chunks.
-        """
-        paths: list[np.ndarray] | None = None
-        collected = np.empty((n_paths, n_steps * self._output_len), dtype=np.float32)
-
-        for step in range(n_steps):
-            if paths is None:
-                qf = np.broadcast_to(
-                    np.sort(self._multivariate_qf([target], freq), axis=1),
-                    (n_paths, self._n_quantiles, self._output_len),
-                )
-            else:
-                qf = np.sort(self._multivariate_qf(paths, freq), axis=1)
-
-            us = rng.random(n_paths)
-            block = self._sampler(qf, us)
-            collected[:, step * self._output_len : (step + 1) * self._output_len] = block
-
-            if step < n_steps - 1:
-                if paths is None:
-                    paths = [target for _ in range(n_paths)]
-                paths = [
-                    np.concatenate([p, np.tile(block[i], (p.shape[0], 1))], axis=1)
-                    for i, p in enumerate(paths)
-                ]
-
-        return collected
 
     def _multivariate_qf(self, contexts: list[np.ndarray], freq: str) -> np.ndarray:
         """Quantile forecast of the final patch for each ``(channels, time)`` context."""

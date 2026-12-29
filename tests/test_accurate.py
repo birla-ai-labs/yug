@@ -1,6 +1,6 @@
 # Copyright 2026 Birla AI Labs
 # SPDX-License-Identifier: Apache-2.0
-"""``mode="accurate"``, and the guarantee that it changes nothing unless asked for.
+"""The decoding both modes share, and what ``mode="accurate"`` adds to it.
 
 Runs against the same tiny staged checkpoint as the pipeline tests. Its weights
 are random, so these tests are about behaviour, not about forecast quality.
@@ -36,31 +36,50 @@ def accurate(pipeline, context, horizon, **kwargs):
     return pipeline.predict(context, horizon, mode="accurate", **kwargs).values
 
 
-# ------------------------------------------------- the default does not move
-@pytest.mark.parametrize("horizon", [5, 16, 40])
-def test_default_forecast_is_the_published_decoding(pipeline, series, horizon):
-    """Re-derives the released algorithm from scratch and demands the same bits.
+# ---------------------------------------------------- the default decoding
+@pytest.mark.parametrize("horizon", [5, 16, 40, 64, 65])
+def test_default_forecast_is_the_documented_decoding(pipeline, series, horizon):
+    """Re-derives the standard decoding from scratch and demands the same bits.
 
-    One independent uniform per path and block from a single stream, the released
-    sampler, the sample fed back in, and the empirical quantile at the end.
+    The first block is the model's own sorted quantiles. Later blocks are the
+    empirical quantiles of paths that each draw a block from their band with
+    evenly spread uniforms and pinned tails, and feed the draw back in. The
+    draws come from a generator seeded off the call's stream, one per series.
     """
     n, out, seed = 12, pipeline._output_len, 3
-    rng = np.random.default_rng(seed)
-    sampler = QuantileSampler(pipeline.quantile_levels)
-    freq_ids, scales = pipeline._freq_tensors("D", n)
-    paths = np.repeat(series[None], n, axis=0)
+    rng = np.random.default_rng(int(np.random.default_rng(seed).integers(2**63)))
+    sampler = QuantileSampler(pipeline.quantile_levels, tails="pinned")
+    n_steps = -(-horizon // out)
+
+    def quantiles(paths):
+        x = torch.from_numpy(paths.reshape(len(paths), -1, pipeline._patch_len).copy())
+        mask = torch.ones_like(x, dtype=torch.bool)
+        freq_ids, scales = pipeline._freq_tensors("D", len(paths))
+        return np.sort(pipeline._last_patch_qf(x, mask, freq_ids, scales).numpy(), axis=1)
+
     with torch.inference_mode():
-        for _ in range(-(-horizon // out)):
-            x = torch.from_numpy(paths.reshape(n, -1, pipeline._patch_len).copy())
-            mask = torch.ones_like(x, dtype=torch.bool)
-            qf = pipeline._last_patch_qf(x, mask, freq_ids, scales).numpy()
-            block = sampler(np.sort(qf, axis=1), rng.random(n))
+        head = quantiles(series[None])[0]
+        qf = np.broadcast_to(head, (n, *head.shape))
+        paths = np.repeat(series[None], n, axis=0)
+        for step in range(n_steps):
+            block = sampler(qf, stratified_uniforms(n, rng))
             paths = np.concatenate([paths, block], axis=1)
-    sampled = paths[:, series.size : series.size + horizon]
-    expected = np.quantile(sampled, pipeline.quantile_levels, axis=0).astype(np.float32)
+            if step < n_steps - 1:
+                qf = quantiles(paths)
+    later = np.quantile(paths[:, series.size + out :], pipeline.quantile_levels, axis=0)
+    expected = np.concatenate([head, later.astype(np.float32)], axis=1)[:, :horizon]
 
     got = pipeline.predict(series, horizon, num_samples=n, seed=seed, engine="exact")
     assert np.array_equal(got.values[0], expected)
+
+
+def test_accurate_without_a_second_window_or_a_floor_is_standard(pipeline, series):
+    """The blend is the only thing accurate mode adds."""
+    assert _half_window(series, 0) is None  # too short for a second window
+    options = {"num_samples": 8, "seed": 0, "context_length": 0, "non_negative": False}
+    a = pipeline.predict(series, 40, mode="accurate", **options).values
+    b = pipeline.predict(series, 40, mode="standard", **options).values
+    assert np.array_equal(a, b)
 
 
 def test_standard_is_the_default_mode(pipeline, series):
@@ -247,41 +266,6 @@ def test_a_failing_second_window_cannot_sink_the_forecast(pipeline, long_series)
     assert np.array_equal(accurate(pipeline, long_series, 16)[0], expected)
 
 
-@pytest.mark.parametrize("non_negative", [None, True, False])
-@pytest.mark.parametrize("covariates", [False, True])
-def test_a_failing_accurate_decode_is_standard_mode(
-    pipeline, long_series, covariates, non_negative
-):
-    """Not blended, not clipped unless asked to be, and the same draws."""
-    original = pipeline._decode_accurate
-    sales = np.random.default_rng(0).poisson(0.3, 1600).astype(np.float32)
-    options = {"num_samples": 8, "context_length": WINDOW, "non_negative": non_negative}
-
-    for x in (long_series, sales):
-        assert _half_window(x, WINDOW) is not None  # there is one to blend in
-        context = [np.stack([x, np.roll(x, 3)])] if covariates else x
-        failures = iter([True])
-
-        def fails_once(*args, failures=failures):
-            band = original(*args)
-            return band * np.nan if next(failures, False) else band
-
-        pipeline._decode_accurate = fails_once
-        got = pipeline.predict(context, 40, mode="accurate", seed=0, **options).values
-        assert next(failures, None) is None  # the failure did happen
-        expected = pipeline.predict(context, 40, seed=0, **options).values
-        assert np.array_equal(got, expected)
-
-
-def test_the_fallback_does_not_clip_a_series_with_a_zero_floor(pessimist):
-    pessimist._decode_accurate = lambda target, freq, n_steps, *_: np.full(
-        (3, n_steps * pessimist._output_len), np.nan, np.float32
-    )
-    assert _has_zero_floor(SALES)
-    assert (accurate(pessimist, SALES, 40) < 0).any()
-    assert (accurate(pessimist, SALES, 40, non_negative=True) >= 0).all()
-
-
 def test_an_outage_after_unusable_values_still_gets_a_forecast(pipeline):
     """Bringing the old values into the window must not bring their overflow in."""
     x = np.full(3000, np.nan)
@@ -409,11 +393,15 @@ def test_non_negative_option(pessimist):
         assert np.array_equal(default, cut if floor_by_default else free)
 
 
-def test_non_negative_in_standard_mode_is_off_unless_asked_for(pessimist):
-    plain = pessimist.predict(SALES, 40, num_samples=8, seed=0).values
-    assert (plain < 0).any()
-    cut = pessimist.predict(SALES, 40, num_samples=8, seed=0, non_negative=True).values
-    assert np.array_equal(cut, np.maximum(plain, 0))
+def test_standard_mode_has_the_same_zero_floor(pessimist):
+    for x, floor_by_default in ((SALES, True), (DECLINING, False)):
+        options = {"num_samples": 8, "seed": 0}
+        free = pessimist.predict(x, 40, non_negative=False, **options).values
+        cut = pessimist.predict(x, 40, non_negative=True, **options).values
+        assert (free < 0).any()
+        assert np.array_equal(cut, np.maximum(free, 0))
+        default = pessimist.predict(x, 40, **options).values
+        assert np.array_equal(default, cut if floor_by_default else free)
 
 
 # --------------------------------------------------------------- covariates
