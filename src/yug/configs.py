@@ -230,10 +230,9 @@ class PredictionConfig:
         half of ``context_length`` is also forecast from its most recent
         half-window, which is blended in with a quarter of the weight.
 
-        ``"standard"`` is the default. Before version 0.2.0 it sampled the first
+        ``"standard"`` is the default. Up to version 0.1.2 it sampled the first
         block too, filled covariates with target values and had no zero floor;
-        ``yug==0.1.2``
-        reproduces those forecasts.
+        ``yug==0.1.2`` reproduces those forecasts.
 
     ``non_negative``
         Whether the forecast is cut off at zero. ``True`` always, ``False``
