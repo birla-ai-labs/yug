@@ -111,7 +111,7 @@ print(forecast.to_dataframe().head())
 ```
 
 > **Note**
-> - `num_samples`: trajectories drawn to estimate the quantile band. More samples give smoother, more accurate quantiles but run slower; the default is `100`. On CPU, a lower value (e.g. `30`) is usually a good trade-off.
+> - `num_samples`: trajectories drawn to estimate the quantile band beyond the first 64 steps. More samples give smoother, more accurate quantiles but run slower; the default is `100`. On CPU, a lower value (e.g. `30`) is usually a good trade-off.
 
 ### 2. Several series at once
 
