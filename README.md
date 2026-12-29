@@ -11,7 +11,9 @@ distribution summarised by quantile levels.
 - Issues and questions: [GitHub Issues](https://github.com/birla-ai-labs/yug/issues)
 
 
-**Latest version: Yug 0.1.2**
+**Latest version: Yug 0.1.3**
+
+> Forecasts from 0.1.3 differ slightly from 0.1.2 because of improved decoding; the model weights are unchanged. Install `yug==0.1.2` to reproduce earlier results.
 
 ---
 
