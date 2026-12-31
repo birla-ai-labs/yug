@@ -26,14 +26,25 @@ honest about multi-block uncertainty.
 A series that repeatedly sits at zero and never goes below it is not forecast
 below zero. That is ``mode="standard"``, the default. ``mode="accurate"`` adds a
 second forecast from a shorter context; see :class:`~yug.configs.PredictionConfig`.
+
+One entry point, several models
+-------------------------------
+:meth:`YugPipeline.from_pretrained` reads the checkpoint's ``config.json`` and
+returns the pipeline it names (``yug_pipeline_class``): a :class:`YugPipeline`
+for ``birlaailabs/yug``, a :class:`~yug.yug1p5.Yug1p5Pipeline` for
+``birlaailabs/yug-1.5``. Every pipeline shares the input handling and the
+decoding above; a subclass supplies its network (``model_class``), what each
+mode adds to the decoding (``_decodings``), and how covariates reach the
+network.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar, cast
 
 import numpy as np
 import torch
@@ -96,6 +107,29 @@ __all__ = ["YugPipeline"]
 CONFIG_NAME = "config.json"
 WEIGHTS_NAME = "model.safetensors"
 
+#: Every pipeline class, by the name a checkpoint's config.json gives as its
+#: ``yug_pipeline_class``. Subclasses of :class:`YugPipeline` register here
+#: when they are defined.
+_PIPELINES: dict[str, type[YugPipeline]] = {}
+
+
+@dataclass(frozen=True)
+class _Decoding:
+    """What one ``mode`` adds to the decoding every mode shares.
+
+    ``second_window``
+        Also forecast from the most recent half of the context window and blend
+        that forecast in (see :func:`_half_window`).
+
+    ``median_path``
+        Roll one extra trajectory forward on the median of its band. Past the
+        first block it gives the 0.5 quantile, and the other quantiles are kept
+        on their side of it.
+    """
+
+    second_window: bool = False
+    median_path: bool = False
+
 
 class YugPipeline(BaseForecastPipeline):
     """Zero-shot probabilistic forecasting with Yug.
@@ -104,9 +138,23 @@ class YugPipeline(BaseForecastPipeline):
     calls apart from the loaded weights, so one instance can serve many series.
     """
 
+    #: The network this pipeline drives, and the config that describes it.
+    model_class: ClassVar[type[torch.nn.Module]] = Yug_Model
+    config_class: ClassVar[type[YugConfig]] = YugConfig
+
+    #: What each ``mode`` adds to the shared decoding.
+    _decodings: ClassVar[Mapping[str, _Decoding]] = {
+        "standard": _Decoding(),
+        "accurate": _Decoding(second_window=True),
+    }
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        _PIPELINES[cls.__name__] = cls
+
     def __init__(
         self,
-        model: Yug_Model,
+        model: torch.nn.Module,
         config: YugConfig,
         *,
         device: str | torch.device | None = None,
@@ -115,10 +163,17 @@ class YugPipeline(BaseForecastPipeline):
         self.config = config
         self.model = model.eval()
         self.device = torch.device(device or next(model.parameters()).device)
-        self.defaults = prediction_config or PredictionConfig()
+        self.defaults = prediction_config or PredictionConfig(
+            context_length=config.context_length
+        )
 
         self.quantile_levels: list[float] = list(config.quantiles)
         self._pinned_sampler = QuantileSampler(self.quantile_levels, tails="pinned")
+        # The level the median path replaces; the nearest to 0.5, as
+        # QuantileForecast.median reads it.
+        self._median_index = int(
+            np.argmin(np.abs(np.asarray(self.quantile_levels) - 0.5))
+        )
 
         self._patch_len = config.patch_len
         self._output_len = config.output_dim
@@ -134,7 +189,7 @@ class YugPipeline(BaseForecastPipeline):
 
     def __repr__(self) -> str:
         return (
-            f"YugPipeline(device={self.device}, "
+            f"{type(self).__name__}(device={self.device}, "
             f"quantile_levels={self.quantile_levels}, "
             f"patch_len={self._patch_len}, output_dim={self._output_len})"
         )
@@ -156,9 +211,15 @@ class YugPipeline(BaseForecastPipeline):
         """Load from a Hugging Face Hub id or a local directory.
 
         ``model_id``
-            ``"birlaailabs/yug"``, or a path to a directory
-            holding ``config.json`` and ``model.safetensors``, or a path
-            straight to a ``.safetensors`` file (then pass ``model_config``).
+            ``"birlaailabs/yug"`` or ``"birlaailabs/yug-1.5"``, or a path to a
+            directory holding ``config.json`` and ``model.safetensors``, or a
+            path straight to a ``.safetensors`` file (then pass ``model_config``).
+
+            The checkpoint's config names the pipeline that runs it, and that
+            pipeline is what is returned: ``YugPipeline.from_pretrained(
+            "birlaailabs/yug-1.5")`` gives a :class:`~yug.yug1p5.Yug1p5Pipeline`.
+            Calling ``from_pretrained`` on a subclass only accepts checkpoints of
+            that subclass.
 
         ``device_map``
             ``"cuda"``, ``"cpu"``, ``"cuda:1"``, ... Defaults to CUDA when an
@@ -169,22 +230,26 @@ class YugPipeline(BaseForecastPipeline):
             checkpoint files that ship without one.
 
         Extra keyword arguments become the defaults for :meth:`predict` — e.g.
-        ``num_samples=200``, ``engine="exact"``.
+        ``num_samples=200``, ``engine="exact"``. ``context_length`` defaults to
+        the window the checkpoint was trained on (its config's
+        ``context_length``).
         """
         device = torch.device(device_map or default_device())
         if device.type == "cuda" and not torch.cuda.is_available():
             logger.warning("CUDA requested but unavailable — falling back to CPU")
             device = torch.device("cpu")
 
-        config, weights_path = cls._resolve(
+        raw_config, weights_path = cls._resolve(
             model_id,
             revision=revision,
             cache_dir=cache_dir,
             token=token,
             model_config=model_config,
         )
+        pipeline_class = cls._pipeline_class_for(raw_config)
+        config = pipeline_class.config_class.from_dict(raw_config)
 
-        model = Yug_Model(config=config.to_arch_dict())
+        model = pipeline_class.model_class(config=config.to_arch_dict())
         state_dict = load_state_dict_from_file(weights_path)
         missing, unexpected = model.load_state_dict(state_dict, strict=False)
         if missing:
@@ -204,12 +269,34 @@ class YugPipeline(BaseForecastPipeline):
 
         model.to(device).to(dtype).eval()
 
-        return cls(
+        prediction_defaults.setdefault("context_length", config.context_length)
+        return pipeline_class(
             model,
             config,
             device=device,
             prediction_config=PredictionConfig(**prediction_defaults),
         )
+
+    @classmethod
+    def _pipeline_class_for(cls, raw_config: Mapping[str, Any]) -> type[YugPipeline]:
+        """The pipeline a checkpoint's config names, if ``cls`` may load it."""
+        name = raw_config.get("yug_pipeline_class", "YugPipeline")
+        target = _PIPELINES.get(name)
+        if target is None:
+            from .__about__ import __version__
+
+            raise ValueError(
+                f"the checkpoint needs {name!r}, which yug {__version__} does not "
+                f"have (it has {sorted(_PIPELINES)}). Upgrading may help: "
+                f"pip install -U yug"
+            )
+        if not issubclass(target, cls):
+            raise ValueError(
+                f"this is a {name} checkpoint, which {cls.__name__} cannot run; "
+                f"load it with {name}.from_pretrained(...) or "
+                f"YugPipeline.from_pretrained(...)"
+            )
+        return target
 
     @staticmethod
     def _resolve(
@@ -219,8 +306,8 @@ class YugPipeline(BaseForecastPipeline):
         cache_dir: str | None,
         token: str | bool | None,
         model_config: dict | YugConfig | None,
-    ):
-        """Return ``(YugConfig, weights_path)`` for a local or Hub id."""
+    ) -> tuple[dict[str, Any], Path]:
+        """Return ``(config dict, weights_path)`` for a local or Hub id."""
         path = Path(model_id)
 
         if path.is_file():
@@ -231,19 +318,17 @@ class YugPipeline(BaseForecastPipeline):
                         f"{path} is a bare checkpoint and no {CONFIG_NAME} sits "
                         f"beside it; pass model_config=... explicitly."
                     )
-                config = YugConfig.from_json_file(sibling)
-            else:
-                config = _as_config(model_config)
-            return config, path
+                return _read_json(sibling), path
+            return _config_dict(model_config), path
 
         if path.is_dir():
             weights = path / WEIGHTS_NAME
             if not weights.exists():
                 raise FileNotFoundError(f"No {WEIGHTS_NAME} inside {path}")
             config = (
-                _as_config(model_config)
+                _config_dict(model_config)
                 if model_config is not None
-                else YugConfig.from_json_file(path / CONFIG_NAME)
+                else _read_json(path / CONFIG_NAME)
             )
             return config, weights
 
@@ -269,9 +354,9 @@ class YugPipeline(BaseForecastPipeline):
             )
 
         config = (
-            _as_config(model_config)
+            _config_dict(model_config)
             if model_config is not None
-            else YugConfig.from_json_file(fetch(CONFIG_NAME))
+            else _read_json(fetch(CONFIG_NAME))
         )
         return config, fetch(WEIGHTS_NAME)
 
@@ -324,9 +409,10 @@ class YugPipeline(BaseForecastPipeline):
 
         ``context_length``
             Most recent points fed to the model; longer histories are cut to
-            their latest ``context_length`` points. Defaults to 2048, the
-            window Yug was trained on (see :class:`~yug.configs.PredictionConfig`).
-            ``None`` uses the load-time default; ``0`` feeds the whole series.
+            their latest ``context_length`` points. Defaults to the window the
+            checkpoint was trained on: 2048 for Yug, 8192 for Yug-1.5 (see
+            :class:`~yug.configs.PredictionConfig`). ``None`` uses the load-time
+            default; ``0`` feeds the whole series.
 
         ``num_samples``
             Trajectories to draw. More narrows Monte Carlo noise in the
@@ -342,7 +428,8 @@ class YugPipeline(BaseForecastPipeline):
             ``"standard"`` (the default) or ``"accurate"``, which adds a second
             forecast from a shorter context: slower, scores better, and the mode
             behind the reported GIFT-Eval scores. See
-            :class:`~yug.configs.PredictionConfig`.
+            :class:`~yug.configs.PredictionConfig` for what each mode does, and
+            for what Yug-1.5 adds to both.
 
         ``non_negative``
             ``True`` cuts the forecast off at zero, ``False`` never does. By
@@ -373,9 +460,11 @@ class YugPipeline(BaseForecastPipeline):
         side = pad_side or d.pad_side
         if engine_mode not in ("cached", "exact"):
             raise ValueError(f"engine must be 'cached' or 'exact', got {engine_mode!r}")
-        decoding = mode or d.mode
-        if decoding not in ("standard", "accurate"):
-            raise ValueError(f"mode must be 'standard' or 'accurate', got {decoding!r}")
+        mode_name = mode or d.mode
+        if mode_name not in self._decodings:
+            names = " or ".join(repr(m) for m in self._decodings)
+            raise ValueError(f"mode must be {names}, got {mode_name!r}")
+        decoding = self._decodings[mode_name]
         floor = non_negative if non_negative is not None else d.non_negative
 
         series_list = _as_series_list(context)
@@ -395,7 +484,7 @@ class YugPipeline(BaseForecastPipeline):
                         engine=engine_mode,
                         pad_side=side,
                         rng=rng,
-                        accurate=decoding == "accurate",
+                        decoding=decoding,
                         non_negative=floor,
                     )
                 )
@@ -416,7 +505,7 @@ class YugPipeline(BaseForecastPipeline):
         engine: str,
         pad_side: str,
         rng: np.random.Generator,
-        accurate: bool,
+        decoding: _Decoding,
         non_negative: bool | None,
     ) -> np.ndarray:
         """One series -> ``(n_quantiles, horizon)``."""
@@ -482,6 +571,7 @@ class YugPipeline(BaseForecastPipeline):
                 engine=engine,
                 pad_side=pad_side,
                 rng=rng,
+                median_path=decoding.median_path,
             )
 
         shortened = _shorten_trailing_gap(target, context_length)
@@ -494,7 +584,7 @@ class YugPipeline(BaseForecastPipeline):
         else:
             target = shortened
         channel = target[0] if multivariate else target
-        half = _half_window(channel, context_length) if accurate else None
+        half = _half_window(channel, context_length) if decoding.second_window else None
         if half is not None:
             recent = forecast_from(target, half)
             # The second opinion may only ever add to a forecast, never sink it.
@@ -530,6 +620,7 @@ class YugPipeline(BaseForecastPipeline):
         engine: str,
         pad_side: str,
         rng: np.random.Generator,
+        median_path: bool = False,
     ) -> np.ndarray:
         """Forecast from the latest ``context_length`` points of one series."""
         multivariate = target.ndim == 2
@@ -561,7 +652,7 @@ class YugPipeline(BaseForecastPipeline):
         # masked out of attention and the normalisation statistics.
         target, _ = pad_to_patch_multiple(target, self._patch_len, pad_side)
 
-        band = self._decode(target, freq, n_steps, n_samples, engine, rng)
+        band = self._decode(target, freq, n_steps, n_samples, engine, rng, median_path)
         band = band[:, :horizon]
 
         if affine is not None:
@@ -578,6 +669,7 @@ class YugPipeline(BaseForecastPipeline):
         n_paths: int,
         engine: str,
         rng: np.random.Generator,
+        median_path: bool = False,
     ) -> np.ndarray:
         """One context window -> ``(n_quantiles, n_steps * output_len)``.
 
@@ -586,36 +678,52 @@ class YugPipeline(BaseForecastPipeline):
         their own, so each path samples the band it is given, evenly, and rolls
         forward on its own draw.
 
+        With ``median_path``, one more path always draws the median (``u =
+        0.5``) and rolls forward on it, in the same batch as the others. Past
+        the first block it is the band's 0.5 quantile, and the other quantiles
+        are clipped to their side of it; the first block is unchanged.
+
         Covariates are only observed up to the forecast origin. They condition
         the first block; past it they are never filled with invented values
         (see ``_COVARIATE_FUTURE``).
         """
+        n_rows = n_paths + 1 if median_path else n_paths
         if target.ndim == 2:
             head = np.sort(self._multivariate_qf([target], freq)[0], axis=0)
             if n_steps == 1:
                 return head
             if _COVARIATE_FUTURE == "masked":
-                advance = self._begin_masked_covariates(target, freq, n_paths)
+                advance = self._begin_masked_covariates(target, freq, n_rows)
             else:
                 _, advance = self._begin_univariate(
-                    target[0], freq, n_steps, n_paths, engine
+                    target[0], freq, n_steps, n_rows, engine
                 )
         else:
-            head, advance = self._begin_univariate(target, freq, n_steps, n_paths, engine)
+            head, advance = self._begin_univariate(target, freq, n_steps, n_rows, engine)
             if n_steps == 1:
                 return head
 
         out = self._output_len
-        sampled = np.empty((n_paths, n_steps * out), dtype=np.float32)
-        qf = np.broadcast_to(head, (n_paths, *head.shape))
+        sampled = np.empty((n_rows, n_steps * out), dtype=np.float32)
+        qf = np.broadcast_to(head, (n_rows, *head.shape))
         for step in range(n_steps):
-            block = self._pinned_sampler(qf, stratified_uniforms(n_paths, rng))
+            us = stratified_uniforms(n_paths, rng)
+            if median_path:
+                us = np.append(us, 0.5)
+            block = self._pinned_sampler(qf, us)
             sampled[:, step * out : (step + 1) * out] = block
             if step < n_steps - 1:
                 qf = np.sort(advance(block), axis=1)
 
-        later = np.quantile(sampled[:, out:], self.quantile_levels, axis=0)
-        return np.concatenate([head, later.astype(np.float32)], axis=1)
+        later = np.quantile(sampled[:n_paths, out:], self.quantile_levels, axis=0)
+        band = np.concatenate([head, later.astype(np.float32)], axis=1)
+        if median_path:
+            m = self._median_index
+            median = sampled[n_paths]
+            band[m] = median
+            band[:m] = np.minimum(band[:m], median)
+            band[m + 1 :] = np.maximum(band[m + 1 :], median)
+        return band
 
     def _begin_univariate(
         self, target: np.ndarray, freq: str, n_steps: int, n_paths: int, engine: str
@@ -738,7 +846,9 @@ class YugPipeline(BaseForecastPipeline):
                 num_workers=0,
                 device=str(self.device),
             )
-            self._forecaster = YugForecaster(model=self.model, cfg=inf_cfg)
+            self._forecaster = YugForecaster(
+                model=cast(Yug_Model, self.model), cfg=inf_cfg
+            )
 
         records = [{"target": c, "freq": freq} for c in contexts]
         result = self._forecaster.predict_batch(records, mode="multivariate")
@@ -748,8 +858,15 @@ class YugPipeline(BaseForecastPipeline):
 
 
 # --------------------------------------------------------------------- helpers
-def _as_config(config: dict | YugConfig) -> YugConfig:
-    return config if isinstance(config, YugConfig) else YugConfig.from_dict(config)
+def _config_dict(config: Mapping[str, Any] | YugConfig) -> dict[str, Any]:
+    return config.to_dict() if isinstance(config, YugConfig) else dict(config)
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    import json
+
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
 
 
 def _as_series_list(context) -> list[np.ndarray]:
@@ -895,3 +1012,6 @@ def _broadcast_freq(freq: str | Sequence[str] | None, n: int) -> list[str]:
     if len(freqs) != n:
         raise ValueError(f"got {len(freqs)} freq values for {n} series")
     return freqs
+
+
+_PIPELINES[YugPipeline.__name__] = YugPipeline
