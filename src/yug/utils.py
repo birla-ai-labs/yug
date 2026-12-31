@@ -42,20 +42,27 @@ FREQ_CORE = {
 
 # pandas >= 2.2 renamed several offset aliases. Map them back onto the codes the
 # model was trained on so a user passing a modern freq string is not silently
-# bucketed as "unknown".
+# bucketed as "unknown". Periods name a year "Y" ("Y-DEC"), offsets "YE".
 _PANDAS_TO_MODEL = {
     "MIN": "T",
     "ME": "M",
     "MS": "M",
     "QE": "Q",
     "QS": "Q",
+    "Y": "A",
     "YE": "A",
     "YS": "A",
     "AE": "A",
     "AS": "A",
     "BA": "A",
     "BAS": "A",
+    "BYE": "A",
+    "BYS": "A",
 }
+
+# Aliases told apart only by case, matched before upper-casing: "ms" is the
+# millisecond (pandas < 2.2 "L", outside the vocabulary), "MS" the month start.
+_CASE_SENSITIVE = {"ms": "L"}
 
 
 # Draws closer to 0 or 1 than this are read as this far out: 4.75 standard
@@ -69,16 +76,20 @@ _BISECTIONS = 40
 def normalize_freq(freq: str | None) -> str:
     """Map a pandas offset alias onto the model's frequency vocabulary.
 
-    ``"15MIN" -> "15T"``, ``"ME" -> "M"``, ``"W-SUN" -> "W"``. Anything
-    unrecognised is passed through upper-cased and will land in the "unknown"
-    bucket at :func:`freq_id` time.
+    ``"15MIN" -> "15T"``, ``"ME" -> "M"``, ``"W-SUN" -> "W"``, ``"Y-DEC" -> "A"``.
+    Old and new pandas spellings of one frequency map to the same code, so the
+    forecast does not depend on the installed pandas. Anything unrecognised is
+    passed through upper-cased and will land in the "unknown" bucket at
+    :func:`freq_id` time, as do sub-second frequencies (``"ms" -> "L"``).
     """
     if not isinstance(freq, str) or not freq:
         return "D"
     freq = freq.split("-")[0]
     match = re.fullmatch(r"(\d+)?(.*)", freq)
     scale_str, core = match.groups() if match else ("", freq)
-    core_mapped = _PANDAS_TO_MODEL.get(core.upper(), core.upper())
+    core_mapped = _CASE_SENSITIVE.get(core)
+    if core_mapped is None:
+        core_mapped = _PANDAS_TO_MODEL.get(core.upper(), core.upper())
     return f"{scale_str}{core_mapped}" if scale_str else core_mapped
 
 

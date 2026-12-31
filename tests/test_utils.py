@@ -26,6 +26,15 @@ from yug.utils import (
         ("MS", "M"),
         ("QE", "Q"),
         ("YE", "A"),
+        ("Y-DEC", "A"),  # pandas >= 2.2 names a yearly period "Y-DEC"
+        ("Y", "A"),
+        ("2Y", "2A"),
+        ("A-DEC", "A"),  # pandas < 2.2
+        ("BYE-DEC", "A"),  # pandas >= 2.2 spelling of "BA-DEC"
+        ("BA-DEC", "A"),
+        ("ms", "L"),  # millisecond, never month start
+        ("100ms", "100L"),
+        ("L", "L"),  # pandas < 2.2 millisecond
         ("W-SUN", "W"),  # anchored offsets drop their anchor
         ("H", "H"),
         (None, "D"),  # missing frequency falls back to daily
@@ -50,6 +59,52 @@ def test_normalize_freq(raw, expected):
 )
 def test_freq_id(freq, expected):
     assert freq_id(freq) == expected
+
+
+@pytest.mark.parametrize(
+    "offset, expected",
+    [
+        ("YearEnd", [7, 1]),
+        ("QuarterEnd", [6, 1]),
+        ("MonthEnd", [5, 1]),
+        ("Week", [4, 1]),
+        ("Day", [3, 1]),
+        ("Hour", [2, 1]),
+        ("Minute", [1, 1]),
+        ("Second", [0, 1]),
+        ("Milli", [8, 1]),  # outside the vocabulary: unknown, not monthly
+    ],
+)
+def test_period_freqstr_lands_in_its_bucket(offset, expected):
+    """The installed pandas's own spelling (a GluonTS start period) maps correctly."""
+    pd = pytest.importorskip("pandas")
+    freqstr = pd.Period("2020-01-01", freq=getattr(pd.offsets, offset)()).freqstr
+    if freqstr is None:  # pandas < 2.2 gives an unanchored weekly period no name
+        pytest.skip(f"pandas {pd.__version__} names no {offset} period")
+    assert freq_id(normalize_freq(freqstr)) == expected
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        ("A-DEC", "Y-DEC"),
+        ("A-DEC", "YE-DEC"),
+        ("BA-DEC", "BYE-DEC"),
+        ("AS-JAN", "YS-JAN"),
+        ("H", "h"),
+        ("T", "min"),
+        ("5T", "5min"),
+        ("S", "s"),
+        ("L", "ms"),
+        ("10L", "10ms"),
+        ("U", "us"),
+        ("N", "ns"),
+        ("M", "ME"),
+        ("Q-DEC", "QE-DEC"),
+    ],
+)
+def test_old_and_new_pandas_aliases_agree(old, new):
+    assert freq_id(normalize_freq(old)) == freq_id(normalize_freq(new))
 
 
 def test_padding_is_a_no_op_when_already_aligned():
