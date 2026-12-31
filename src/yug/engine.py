@@ -26,6 +26,11 @@ The univariate model is strictly causal at the patch level:
 So the context can be encoded once and its per-layer K/V reused by every path
 at every step, with only the newly generated patches pushed through.
 
+One engine serves both architectures. Yug and Yug-1.5 run the same univariate
+stack under the same module names (:class:`~yug.yug1p5.Yug1p5Model` differs only
+in its covariate path), so the engine reads the weights it needs by name and
+takes the RoPE table's construction from the model's own rope.
+
 Memory
 ------
 The context's K/V are kept once, at batch 1. Each path stores only the patches
@@ -132,10 +137,12 @@ class CachedUnivariateEngine:
     def _rope(self, total_len: int, dtype: torch.dtype):
         """cos/sin for absolute positions ``0 .. total_len-1``.
 
-        Reproduces ``Yug_RoPEEmbedding._update_cache`` exactly, including
-        the ``repeat_interleave(2)`` pairing and building ``t`` in the
-        activation dtype. Index ``i``'s value does not depend on ``total_len``,
-        so one oversized table serves every chunk.
+        Reproduces the model's own ``_update_cache`` exactly, including the
+        ``repeat_interleave(2)`` pairing. Yug builds ``t`` in the activation
+        dtype; a rope that sets ``fp32_angles`` (Yug-1.5's) computes the angles
+        in float32 and casts only the finished table. The two agree in float32.
+        Index ``i``'s value does not depend on ``total_len``, so one oversized
+        table serves every chunk.
         """
         if (
             self._cos is not None
@@ -144,10 +151,17 @@ class CachedUnivariateEngine:
         ):
             return self._cos, self._sin
         rope = self.layers[0].self_attn_tar.rope
-        t = torch.arange(total_len, device=self.device, dtype=dtype)
-        freqs = torch.einsum("i,j->ij", t, rope.inv_freq.to(dtype))
-        emb = freqs.repeat_interleave(2, dim=-1)
-        self._cos, self._sin, self._rope_len = emb.cos(), emb.sin(), total_len
+        if getattr(rope, "fp32_angles", False):
+            t = torch.arange(total_len, device=self.device, dtype=torch.float32)
+            inv_freq = rope.inv_freq.to(device=self.device, dtype=torch.float32)
+            emb = (t[:, None] * inv_freq[None, :]).repeat_interleave(2, dim=-1)
+            self._cos, self._sin = emb.cos().to(dtype), emb.sin().to(dtype)
+        else:
+            t = torch.arange(total_len, device=self.device, dtype=dtype)
+            freqs = torch.einsum("i,j->ij", t, rope.inv_freq.to(dtype))
+            emb = freqs.repeat_interleave(2, dim=-1)
+            self._cos, self._sin = emb.cos(), emb.sin()
+        self._rope_len = total_len
         return self._cos, self._sin
 
     @staticmethod

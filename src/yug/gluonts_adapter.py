@@ -38,7 +38,7 @@ def _entry_freq(entry: dict, fallback: str) -> str:
 
 
 class YugPredictor:
-    """GluonTS ``Predictor`` interface over the Yug pipeline.
+    """GluonTS ``Predictor`` interface over a Yug pipeline (any Yug model).
 
     Zero-shot only: ``train`` and ``finetune`` raise. Fine-tune a checkpoint
     separately, then load the result here.
@@ -46,9 +46,13 @@ class YugPredictor:
     Example::
 
         predictor = YugPredictor.from_pretrained(
-            "birlaailabs/yug", freq="H", prediction_length=48,
+            "birlaailabs/yug-1.5", freq="H", prediction_length=48,
         )
         forecasts = list(predictor.predict(dataset))
+
+    ``from_pretrained`` loads through :meth:`YugPipeline.from_pretrained
+    <yug.pipeline.YugPipeline.from_pretrained>`, so the checkpoint picks its
+    own pipeline.
     """
 
     def __init__(
@@ -58,8 +62,10 @@ class YugPredictor:
         freq: str = "D",
         prediction_length: int | None = None,
         num_samples: int = 100,
-        # The window Yug was trained on and its GIFT-Eval scores were made at.
-        context_length: int | None = 2048,
+        # None: the pipeline's default, which is the window the checkpoint was
+        # trained on and its GIFT-Eval scores were made at (2048 for Yug, 8192
+        # for Yug-1.5). 0 feeds whole series.
+        context_length: int | None = None,
         engine: str = "cached",
         pad_side: str = "left",
         seed: int = 0,
@@ -73,7 +79,9 @@ class YugPredictor:
         self.prediction_length = prediction_length
         self.num_samples = int(num_samples)
         self.lead_time = int(lead_time)
-        self.context_length = context_length
+        self.context_length = (
+            pipeline.defaults.context_length if context_length is None else context_length
+        )
         self.engine = engine
         self.pad_side = pad_side
         self.seed = int(seed)

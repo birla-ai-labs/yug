@@ -6,7 +6,8 @@ previously unseen series without task-specific training or per-series tuning:
 given a historical context and a forecast horizon, it returns a predictive
 distribution summarised by quantile levels.
 
-- Model weights: [`birlaailabs/yug`](https://huggingface.co/birlaailabs/yug)
+- Model weights: [`birlaailabs/yug`](https://huggingface.co/birlaailabs/yug),
+  [`birlaailabs/yug-1.5`](https://huggingface.co/birlaailabs/yug-1.5)
 - Package: `pip install yug`
 - Issues and questions: [GitHub Issues](https://github.com/birla-ai-labs/yug/issues)
 
@@ -14,6 +15,19 @@ distribution summarised by quantile levels.
 **Latest version: Yug 0.1.3**
 
 > Forecasts from 0.1.3 differ slightly from 0.1.2 because of improved decoding; the model weights are unchanged. Install `yug==0.1.2` to reproduce earlier results.
+
+---
+
+## Update: Yug-1.5
+
+A second model, served by the same package and the same API.
+
+- **Same code, new model id.** `YugPipeline.from_pretrained("birlaailabs/yug-1.5")`
+  returns the pipeline for Yug-1.5; inputs, covariates, modes and outputs work exactly
+  as for Yug.
+- **Four times the context.** Yug-1.5 reads up to 8,192 points of history, against
+  2,048 for Yug.
+- **Smaller.** 215.3M parameters, against 271.8M.
 
 ---
 
@@ -40,6 +54,11 @@ First public release of Yug.
 | Model | Parameters | Quantile levels | Context length |
 |---|---|---|---|
 | [`birlaailabs/yug`](https://huggingface.co/birlaailabs/yug) | 271.8M | 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9 | 2048 |
+| [`birlaailabs/yug-1.5`](https://huggingface.co/birlaailabs/yug-1.5) | 215.3M | 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9 | 8192 |
+
+`YugPipeline.from_pretrained` reads the checkpoint's `config.json` and returns the
+pipeline for that model (`YugPipeline` for Yug, `Yug1p5Pipeline` for Yug-1.5). Each
+uses its own context length unless you pass `context_length`.
 
 
 ---
@@ -71,6 +90,8 @@ default, or `HF_HOME` if set).
 ---
 
 ## Code examples
+
+Every example works with either model. To use Yug-1.5, load `"birlaailabs/yug-1.5"`.
 
 ### 1. Forecast one series
 
@@ -158,7 +179,8 @@ forecast = pipeline.predict(context, prediction_length=48, mode="accurate")
 
 Accurate mode uses the same model and the same weights, with a more careful
 decoding procedure that makes better use of long histories. It takes about
-twice as long when the history is long.
+twice as long when the history is long (longer than half the model's context
+length: 1,024 points for Yug, 4,096 for Yug-1.5).
 
 If you do not set `mode`, Yug uses `mode="standard"`. The GIFT-Eval results we
 report use `mode="accurate"`.
@@ -171,7 +193,10 @@ report use `mode="accurate"`.
 
 - [`notebooks/quickstart.ipynb`](notebooks/quickstart.ipynb): forecast, plot
   and score a series end to end. Self-contained; generates its own data.
-- [`notebooks/gift_eval.ipynb`](notebooks/gift_eval.ipynb): run the GIFT-Eval benchmark to reproduce the published scores.
+- [`notebooks/yug-1.5-quickstart.ipynb`](notebooks/yug-1.5-quickstart.ipynb):
+  Yug-1.5 end to end, both modes, covariates, and a backtest against Yug on
+  hourly electricity prices.
+- [`notebooks/gift_eval.ipynb`](notebooks/gift_eval.ipynb): run the GIFT-Eval benchmark to reproduce the published scores, for either model (`MODEL_ID`).
 
 ---
 

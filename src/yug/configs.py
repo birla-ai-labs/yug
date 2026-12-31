@@ -68,6 +68,21 @@ class YugConfig:
     ``expansion`` is the MLP hidden-dim multiplier. It may be fractional (the
     V19 checkpoint trains at 1.25); :class:`~yug.model.Yug_MLP` rounds
     ``hidden_size * expansion`` to the nearest int for the actual layer width.
+
+    The remaining fields are metadata, never passed to the network:
+
+    ``model_type``, ``architectures``, ``library_name``
+        What the Hugging Face Hub reads to label the checkpoint.
+
+    ``yug_pipeline_class``
+        The pipeline that runs the checkpoint. :meth:`YugPipeline.from_pretrained
+        <yug.pipeline.YugPipeline.from_pretrained>` reads it to pick the
+        architecture, so one entry point loads every Yug model. A config.json
+        without it is a Yug checkpoint.
+
+    ``context_length``
+        The window the checkpoint was trained on and scored at; the pipeline
+        uses it as the default ``context_length`` of a forecast.
     """
 
     patch_len: int = 16
@@ -86,8 +101,14 @@ class YugConfig:
     )
 
     model_type: str = "yug"
+    architectures: list[str] = field(default_factory=lambda: ["Yug_Model"])
+    library_name: str = "yug"
+    yug_pipeline_class: str = "YugPipeline"
+    context_length: int = 2048
 
     def __post_init__(self) -> None:
+        if self.context_length < 1:
+            raise ValueError(f"context_length must be >= 1, got {self.context_length}")
         self.quantiles = [float(q) for q in self.quantiles]
         if not self.quantiles:
             raise ValueError("quantiles must be a non-empty list")
@@ -188,11 +209,13 @@ class PredictionConfig:
 
     ``context_length``
         How many of the most recent points are fed to the model; longer
-        histories are cut to their latest ``context_length`` points. Defaults
-        to 2048, the window length Yug was trained on and the setting its
-        published benchmark scores were produced with. Feeding more history
-        is possible but takes the model outside its training regime and, on
-        GIFT-Eval, scores worse. ``None`` or ``0`` disables the cut.
+        histories are cut to their latest ``context_length`` points. A pipeline
+        loaded with :meth:`~yug.pipeline.YugPipeline.from_pretrained` defaults
+        to the window its checkpoint was trained on and scored at (the
+        config.json's ``context_length``): 2048 for Yug, 8192 for Yug-1.5. 2048
+        is also the default of this class. Feeding more history than that is
+        possible but takes the model outside its training regime and, for Yug
+        on GIFT-Eval, scores worse. ``None`` or ``0`` disables the cut.
 
     ``num_samples``
         Independent sampled trajectories. The returned quantile band is the
@@ -233,6 +256,11 @@ class PredictionConfig:
         ``"standard"`` is the default. Up to version 0.1.2 it sampled the first
         block too, filled covariates with target values and had no zero floor;
         ``yug==0.1.2`` reproduces those forecasts.
+
+        Yug-1.5 adds one step to both of its modes: one extra trajectory always
+        draws the median of its band and feeds it back. Past the first block it
+        gives the forecast's median, and every other quantile is kept on its
+        side of that median. It does not count towards ``num_samples``.
 
     ``non_negative``
         Whether the forecast is cut off at zero. ``True`` always, ``False``

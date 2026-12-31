@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 import torch
 
-from yug import YugConfig, YugPipeline
+from yug import Yug1p5Config, Yug1p5Model, Yug1p5Pipeline, YugConfig, YugPipeline
 from yug.model import Yug_Model
 
 
@@ -74,3 +74,48 @@ def series() -> np.ndarray:
     """A seasonal series with trend — 256 points, cleanly patch-aligned."""
     t = np.arange(256, dtype=np.float32)
     return (5.0 * np.sin(2 * np.pi * t / 32.0) + 0.02 * t + 10.0).astype(np.float32)
+
+
+# ------------------------------------------------------------------ Yug-1.5
+@pytest.fixture(scope="session")
+def tiny_config_1p5() -> Yug1p5Config:
+    """Yug-1.5's architecture at the tiny size, with a 512-point window.
+
+    A 512-point window has a 256-point half, the shortest the second window of
+    ``mode="accurate"`` may be, so both modes can be exercised on short series.
+    """
+    return Yug1p5Config(
+        patch_len=8,
+        output_dim=16,
+        hidden_dim=32,
+        d_model=32,
+        freq_num=9,
+        num_attn_heads=4,
+        dropout=0.0,
+        eps=1e-6,
+        kernel_size=3,
+        num_decoder_layers=2,
+        quantiles=[0.1, 0.5, 0.9],
+        context_length=512,
+    )
+
+
+@pytest.fixture(scope="session")
+def tiny_model_1p5(tiny_config_1p5: Yug1p5Config) -> Yug1p5Model:
+    torch.manual_seed(0)
+    return Yug1p5Model(config=tiny_config_1p5).eval()
+
+
+@pytest.fixture(scope="session")
+def staged_checkpoint_1p5(tmp_path_factory, tiny_model_1p5, tiny_config_1p5):
+    """A Yug-1.5 checkpoint directory laid out like a published Hub repo."""
+    out = tmp_path_factory.mktemp("checkpoint_1p5")
+    Yug1p5Pipeline(tiny_model_1p5, tiny_config_1p5, device="cpu").save_pretrained(out)
+    return out
+
+
+@pytest.fixture
+def pipeline_1p5(staged_checkpoint_1p5) -> Yug1p5Pipeline:
+    pipe = YugPipeline.from_pretrained(staged_checkpoint_1p5, device_map="cpu")
+    assert isinstance(pipe, Yug1p5Pipeline)
+    return pipe
